@@ -62,6 +62,27 @@ server {
         return 404;
     }
 
+    # Authenticated State Channel SSE/HTTP. EventSource cannot attach an
+    # Authorization header, so it uses a short-lived route-bound token in the
+    # query string; access logging remains disabled. Buffering/cache must stay
+    # off so projections and heartbeats reach the browser immediately.
+    location ^~ /_api/state-channels/v1/ {
+        client_max_body_size 256k;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_connect_timeout 3s;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-SSL-Client-Verify "";
+        proxy_set_header X-Particle-Node-Proxy-Token "";
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 90s;
+        proxy_send_timeout 15s;
+    }
+
     location / {
         proxy_pass http://127.0.0.1:8080;
         proxy_connect_timeout 3s;

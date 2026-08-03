@@ -33,6 +33,18 @@ def test_attach_route_creates_route_and_lists_subscribers():
     assert hub.route_subscribers("route-1") == [sid]
 
 
+def test_bounded_peer_windows_rotate_without_starving_large_routes():
+    hub = make_hub(max_fanout=16)
+    requester = hub.create_session(FakeWebSocket())
+    hub.attach_route(requester, "large-route")
+    peers = [{"sessionId": f"peer-{index:03d}", "keyId": f"{index:064x}"} for index in range(40)]
+    windows = [hub.bounded_peer_window(requester, "large-route", peers, 16) for _ in range(3)]
+    assert all(len(window) == 16 for window in windows)
+    assert all(len({peer["sessionId"] for peer in window}) == 16 for window in windows)
+    assert len({peer["sessionId"] for window in windows for peer in window}) == 40
+    assert hub.metrics.snapshot()["counters"]["peer_discovery_windows"] == 3
+
+
 def test_attach_route_enforces_max_routes_per_session():
     hub = make_hub(max_routes_per_session=2)
     sid = hub.create_session(FakeWebSocket())

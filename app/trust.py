@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
-"""Signed node manifests and short-lived admission grants for protocol v2."""
+"""Signed node manifests and short-lived admission grants for protocols v2/v3."""
 
 from __future__ import annotations
 
@@ -26,6 +26,11 @@ def _raw_signature(private_key, payload: bytes) -> bytes:
     return r.to_bytes(32, "big") + s.to_bytes(32, "big")
 
 
+def _manifest_refresh_margin(ttl_seconds: int) -> int:
+    """Keep manifests stable while retaining a bounded pre-expiry refresh window."""
+    return min(60, max(1, ttl_seconds // 2))
+
+
 class NodeTrust:
     def __init__(self, config: Config):
         self.config = config
@@ -39,6 +44,7 @@ class NodeTrust:
         if not self.config.signing_key_activates_at <= self.started_at <= self.config.signing_key_expires_at:
             raise RuntimeError("configured node signing key is outside its activation window")
         self._manifest: dict | None = None
+        self._manifest_v3: dict | None = None
 
     def _load_private_key(self):
         pem = self.config.signing_key_pem.encode("utf-8") if self.config.signing_key_pem else b""
@@ -77,7 +83,7 @@ class NodeTrust:
         issued_at = int(time.time() if now is None else now)
         if now is None and self._manifest is not None:
             expires_at = self._manifest["payload"]["expiresAt"]
-            if issued_at < expires_at - 60:
+            if issued_at < expires_at - _manifest_refresh_margin(self.config.manifest_ttl_seconds):
                 return self._manifest
         protocols = ["particle-discovery/1"]
         endpoints = {
@@ -87,6 +93,19 @@ class NodeTrust:
         if self.config.advertise_v2:
             protocols.extend(["particle-session/2", "particle-route/2", "particle-signal/2"])
             endpoints["websocketV2"] = self.config.public_ws_url
+        if self.config.advertise_v3:
+            protocols.extend(["particle-session/3", "particle-rendezvous/3"])
+            if self.config.v3_atlas_enabled:
+                protocols.append("particle-atlas/3")
+            endpoints["websocketV3"] = self.config.public_v3_ws_url
+            endpoints["manifestV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/manifest"
+            endpoints["admissionV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/admission"
+            if self.config.state_sse_enabled:
+                protocols.append("particle-state-channel/1")
+                endpoints["stateChannelSseV1"] = self.config.public_state_sse_url.rstrip("/")
+                endpoints["stateChannelLeaseV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/state-channels/lease"
+            if self.config.v3_atlas_enabled:
+                endpoints["atlasV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/atlas"
         if self.config.node_mesh_enabled:
             protocols.append("particle-node/1")
             endpoints["nodeMesh"] = self.config.public_node_ws_url
@@ -110,6 +129,69 @@ class NodeTrust:
         signed = self.sign_object(payload)
         if now is None:
             self._manifest = signed
+        return signed
+
+    def manifest_v3(self, now: int | None = None) -> dict:
+        """Return the additive V3 advertisement; callers gate it with advertise_v3."""
+        issued_at = int(time.time() if now is None else now)
+        if now is None and self._manifest_v3 is not None:
+            refresh_margin = _manifest_refresh_margin(self.config.manifest_ttl_seconds)
+            if issued_at < self._manifest_v3["payload"]["expiresAt"] - refresh_margin:
+                return self._manifest_v3
+        protocols = ["particle-session/3", "particle-rendezvous/3"]
+        endpoints = {
+            "http": self.config.public_base_url.rstrip("/"),
+            "websocketV3": self.config.public_v3_ws_url,
+            "admissionV3": f"{self.config.public_base_url.rstrip('/')}/v3/admission",
+        }
+        if self.config.state_sse_enabled:
+            protocols.append("particle-state-channel/1")
+            endpoints["stateChannelSseV1"] = self.config.public_state_sse_url.rstrip("/")
+            endpoints["stateChannelLeaseV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/state-channels/lease"
+        if self.config.v3_atlas_enabled:
+            protocols.append("particle-atlas/3")
+            endpoints["atlasV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/atlas"
+        payload = {
+            "format": "particle-node-manifest/3",
+            "nodeId": self.config.node_id,
+            "networkRootId": self.config.network_root_id,
+            "networkRootVersion": self.config.network_root_version,
+            "networkRootRollbackVersion": self.config.network_root_rollback_version,
+            "protocols": protocols,
+            "endpoints": endpoints,
+            "capabilities": {
+                "opaqueRendezvous": True,
+                "boundedAtlas": self.config.v3_atlas_enabled,
+                "atlasMeshPropagation": self.config.v3_atlas_mesh_enabled and self.config.node_mesh_enabled,
+                "stateless": True,
+                "persistentRealmState": False,
+                "fallbackProtocols": ["particle-session/2", "particle-session/1"],
+                "downgradePolicy": "fail-closed-after-v3-advertisement",
+                "stateChannelsSse": self.config.state_sse_enabled,
+            },
+            "limits": {
+                "maxFrameBytes": self.config.max_frame_bytes,
+                "maxRoutesPerSession": self.config.max_routes_per_session,
+                "maxFanout": self.config.max_fanout,
+                "outboundQueueFrames": self.config.outbound_queue_frames,
+                "outboundQueueBytes": self.config.outbound_queue_bytes,
+                "atlasMaxTtlSeconds": self.config.v3_atlas_max_ttl_seconds if self.config.v3_atlas_enabled else 0,
+                "atlasMaxPayloadBytes": self.config.v3_max_atlas_payload_bytes if self.config.v3_atlas_enabled else 0,
+                "stateChannelMaxMessageBytes": self.config.state_sse_max_message_bytes if self.config.state_sse_enabled else 0,
+                "stateChannelLeaseSeconds": self.config.state_sse_lease_ttl_seconds if self.config.state_sse_enabled else 0,
+            },
+            "signingPublicKeyHex": self.public_key_raw.hex(),
+            "signingKeyId": self.key_id,
+            "signingKeyValidity": {
+                "activatesAt": self.config.signing_key_activates_at,
+                "expiresAt": self.config.signing_key_expires_at,
+            },
+            "issuedAt": issued_at,
+            "expiresAt": issued_at + self.config.manifest_ttl_seconds,
+        }
+        signed = self.sign_object(payload)
+        if now is None:
+            self._manifest_v3 = signed
         return signed
 
     def manifest_hash(self, manifest: dict | None = None) -> str:
@@ -145,6 +227,119 @@ class NodeTrust:
             and claims.get("protocol") == "particle-session/2"
             and hmac.compare_digest(str(claims.get("keyHash", "")), key_hash)
             and isinstance(claims.get("nonceHash"), str) and len(claims["nonceHash"]) == 64
+            and isinstance(claims.get("issuedAt"), int) and not isinstance(claims.get("issuedAt"), bool)
+            and isinstance(claims.get("expiresAt"), int) and not isinstance(claims.get("expiresAt"), bool)
+            and claims["issuedAt"] <= current <= claims["expiresAt"]
+        )
+
+    def issue_admission_v3(
+        self,
+        public_key_hex: str,
+        nonce: str,
+        requested_capabilities: list[str],
+        now: int | None = None,
+    ) -> dict:
+        issued_at = int(time.time() if now is None else now)
+        allowed = {"opaque-rendezvous"}
+        if self.config.v3_atlas_enabled:
+            allowed.update({"atlas-publish", "atlas-query"})
+        if self.config.state_sse_enabled:
+            allowed.add("state-channel-sse")
+        capabilities = sorted(set(requested_capabilities).intersection(allowed))
+        claims = {
+            "format": "particle-admission/3",
+            "issuer": self.config.node_id,
+            "keyHash": hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest(),
+            "nonceHash": hashlib.sha256(nonce.encode("utf-8")).hexdigest(),
+            "protocol": "particle-session/3",
+            "capabilities": capabilities,
+            "issuedAt": issued_at,
+            "expiresAt": issued_at + self.config.admission_ttl_seconds,
+        }
+        return self.sign_object(claims)
+
+    def verify_admission_v3(
+        self,
+        grant: dict,
+        public_key_hex: str,
+        required_capability: str | None = None,
+        now: int | None = None,
+    ) -> bool:
+        if not self.verify_signed_object(grant):
+            return False
+        claims = grant["payload"]
+        if set(claims) != {
+            "format", "issuer", "keyHash", "nonceHash", "protocol", "capabilities", "issuedAt", "expiresAt",
+        }:
+            return False
+        current = int(time.time() if now is None else now)
+        try:
+            key_hash = hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest()
+        except (TypeError, ValueError):
+            return False
+        capabilities = claims.get("capabilities")
+        return (
+            claims.get("format") == "particle-admission/3"
+            and claims.get("issuer") == self.config.node_id
+            and claims.get("protocol") == "particle-session/3"
+            and hmac.compare_digest(str(claims.get("keyHash", "")), key_hash)
+            and isinstance(claims.get("nonceHash"), str) and len(claims["nonceHash"]) == 64
+            and isinstance(capabilities, list) and all(isinstance(item, str) for item in capabilities)
+            and (required_capability is None or required_capability in capabilities)
+            and isinstance(claims.get("issuedAt"), int) and not isinstance(claims.get("issuedAt"), bool)
+            and isinstance(claims.get("expiresAt"), int) and not isinstance(claims.get("expiresAt"), bool)
+            and claims["issuedAt"] <= current <= claims["expiresAt"]
+        )
+
+    def issue_state_channel_lease(
+        self,
+        public_key_hex: str,
+        route_tag: str,
+        channel_id: str,
+        role: str,
+        now: int | None = None,
+    ) -> dict:
+        issued_at = int(time.time() if now is None else now)
+        claims = {
+            "format": "particle-state-channel-lease/1",
+            "issuer": self.config.node_id,
+            "keyHash": hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest(),
+            "routeTag": route_tag,
+            "channelId": channel_id,
+            "role": role,
+            "issuedAt": issued_at,
+            "expiresAt": issued_at + self.config.state_sse_lease_ttl_seconds,
+        }
+        return self.sign_object(claims)
+
+    def verify_state_channel_lease(
+        self,
+        lease: dict,
+        *,
+        route_tag: str | None = None,
+        channel_id: str | None = None,
+        required_role: str | None = None,
+        now: int | None = None,
+    ) -> bool:
+        if not self.config.state_sse_enabled or not self.verify_signed_object(lease):
+            return False
+        claims = lease["payload"]
+        if set(claims) != {
+            "format", "issuer", "keyHash", "routeTag", "channelId", "role", "issuedAt", "expiresAt",
+        }:
+            return False
+        current = int(time.time() if now is None else now)
+        role = claims.get("role")
+        return (
+            claims.get("format") == "particle-state-channel-lease/1"
+            and claims.get("issuer") == self.config.node_id
+            and isinstance(claims.get("keyHash"), str) and len(claims["keyHash"]) == 64
+            and isinstance(claims.get("routeTag"), str) and len(claims["routeTag"]) == 64
+            and isinstance(claims.get("channelId"), str) and 1 <= len(claims["channelId"]) <= 128
+            and role in {"authority", "client"}
+            and (route_tag is None or hmac.compare_digest(claims["routeTag"], route_tag))
+            and (channel_id is None or hmac.compare_digest(claims["channelId"], channel_id))
+            and (required_role is None or role == required_role)
             and isinstance(claims.get("issuedAt"), int) and not isinstance(claims.get("issuedAt"), bool)
             and isinstance(claims.get("expiresAt"), int) and not isinstance(claims.get("expiresAt"), bool)
             and claims["issuedAt"] <= current <= claims["expiresAt"]

@@ -46,6 +46,7 @@ class RateLimiterRegistry:
         "ATTACH_ROUTE": (4.0, 4.0 / 60.0),
         "SIGNAL": (40.0, 20.0),
         "SIGNAL_V2": (40.0, 20.0),
+        "RENDEZVOUS_V3": (40.0, 20.0),
         "FORWARD": (10.0, 5.0),
         "DISCOVER": (10.0, 2.0),
         "HEARTBEAT": (1.0, 1.0 / 20.0),

@@ -106,7 +106,53 @@ requests plus `/v2/admission` and `/v2/turn`. Cloudflare does not inspect
 WebSocket frames after the 101 upgrade, so the server's frame, operation,
 queue, and proof limits remain mandatory.
 
-## 8. Verify end-to-end
+## 8. Select connectivity mode and verify end-to-end
+
+Realm Network release `2026.08.02-r7` uses managed Cloudflare TURN and enables
+the bounded State Channel SSE route by default:
+
+```text
+PARTICLE_TURN_DISABLED=false
+PARTICLE_READINESS_REQUIRE_TURN=true
+PARTICLE_STATE_SSE=true
+```
+
+The one-shot cutover writes these values when the owner supplies
+`--turn-mode cloudflare`. Preflight requires the complete backend-only key pair
+and a healthy bounded provider probe. Clients receive short-lived ICE servers;
+the permanent token never leaves the backend.
+
+Create a dedicated production TURN key and install its complete pair through
+the hidden-prompt helper:
+
+```bash
+sudo python3 /opt/particle-masterserver/deployment/realm-network-v3/configure_cloudflare_turn.py
+```
+
+The helper accepts neither value on the command line, hides both prompts,
+validates the 32-character key ID and 64-character API token, creates a
+root-only timestamped backup, and atomically replaces only those two variables
+in `/etc/particle-masterserver.env`. Expected output contains `PASS`, a backup
+ID, `Complete credential pair installed atomically without display`, and
+`Services restarted: no`; it never prints either credential. Restart the
+masterserver only after the Realm Network preflight passes.
+
+The permanent token is backend-only. It must never enter browser configuration,
+source control, a deployment archive, command arguments, screenshots, logs, or
+test receipts. The backend alone calls
+`https://rtc.live.cloudflare.com/v1/turn/keys/{key-id}/credentials/generate-ice-servers`.
+Cloudflare mode requires `PARTICLE_TURN_TTL_SECONDS` from 300 through 86400
+seconds and filters browser-blocked port 53 URLs. It retains UDP 3478 and
+TURN-over-TLS on TCP 443 plus safe TCP fallbacks. Cloudflare documents a 48-hour
+provider maximum; this server intentionally caps credentials at 24 hours.
+
+When disabled mode is false and both Cloudflare fields are populated, managed
+TURN is authoritative and never falls back to coturn on error. A partial pair
+fails startup. Rotate the
+key ID and token together in one helper run; clear both together only when
+deliberately returning to legacy TURN. Managed TURN is outbound HTTPS from the
+Pi, so it needs no TURN DNS record, certificate, router forwarding, public Pi
+port, or local coturn service.
 
 ```bash
 curl -i https://discovery.<your-domain>/healthz   # expect 204
@@ -115,10 +161,12 @@ curl -i https://discovery.<your-domain>/healthz   # expect 204
 Run both a two-client V1 compatibility test and a pinned V2 test with
 `tests/network/mesh_test.py`, then validate the V2 evidence offline.
 
-If this Pi also runs coturn, start from `coturn/turnserver.conf.example`, replace
-the secret/certificate/address values, set the resulting file to mode `0600`,
-and open only ports 3478, 5349, and UDP 49152-49407. Confirm allocation,
-bandwidth, and private-peer denials before running the forced-relay gate.
+Self-hosted coturn remains an optional provider. Start
+from `coturn/turnserver.conf.example`, replace the secret/certificate/address
+values, set the resulting file to mode `0600`, and open only ports 3478, 5349,
+and UDP 49152-49407. Confirm allocation, bandwidth, and private-peer denials
+before running a forced-relay gate. It is not used by the r7 managed-provider
+cutover, but may be retained for rollback.
 
 ## 9. 1 GB RAM guardrails
 

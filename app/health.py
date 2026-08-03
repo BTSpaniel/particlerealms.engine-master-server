@@ -40,8 +40,11 @@ def readiness_reasons(hub: Hub, config: Config, metrics: Metrics, trust=None, no
 
 
 def _turn_configured(config: Config) -> bool:
+    if config.turn_disabled:
+        return False
     return bool(
-        config.turn_shared_secret
+        (config.cloudflare_turn_key_id and config.cloudflare_turn_api_token)
+        or config.turn_shared_secret
         or config.turn_shared_secrets_json.strip() not in {"", "[]"}
         or config.turn_servers_json.strip() not in {"", "[]"}
     )

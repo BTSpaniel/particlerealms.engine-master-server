@@ -64,6 +64,7 @@ def create_v2_router(
     trust: NodeTrust,
     metrics: Metrics,
     node_mesh: NodeMesh,
+    turn_issuer: TurnCredentialIssuer | None = None,
 ) -> APIRouter:
     router = APIRouter()
     admission_limiter = AdmissionLimiter(
@@ -82,17 +83,21 @@ def create_v2_router(
     signal_global_limiter = TokenBucket(
         config.signal_global_burst, config.signal_global_per_second,
     )
-    turn_issuer = TurnCredentialIssuer(config)
+    turn_issuer = turn_issuer or TurnCredentialIssuer(config)
 
     @router.get("/status")
     async def status():
         protocols = trust.manifest()["payload"]["protocols"]
+        reasons = readiness_reasons(hub, config, metrics, trust, node_mesh)
         return {
             "service": "particle-masterserver",
             "version": 2,
             "nodeId": config.node_id,
-            "ready": not readiness_reasons(hub, config, metrics, trust, node_mesh),
+            "ready": not reasons,
+            "readinessReasons": reasons,
             "protocols": protocols,
+            "v3Advertised": config.advertise_v3,
+            "turnMode": "direct" if config.turn_disabled else "relay",
             "uptimeSeconds": max(0, int(time.time()) - trust.started_at),
         }
 
@@ -158,10 +163,17 @@ def create_v2_router(
         if not isinstance(grant, dict) or not isinstance(public_key_hex, str) or not trust.verify_admission(grant, public_key_hex):
             raise HTTPException(status_code=401, detail="valid admission grant required")
         try:
-            credentials = turn_issuer.issue(public_key_hex)
+            credentials = await turn_issuer.issue(public_key_hex)
         except (ValueError, TypeError) as exc:
-            raise HTTPException(status_code=503, detail="TURN is unavailable") from exc
-        metrics.increment("turn_credentials_issued")
+            raise HTTPException(
+                status_code=503,
+                detail="TURN is unavailable",
+                headers={"Retry-After": "1"},
+            ) from None
+        if credentials.get("relayAvailable") is False:
+            metrics.increment("direct_ice_configurations_issued")
+        else:
+            metrics.increment("turn_credentials_issued")
         return credentials
 
     @router.get("/metrics")
@@ -392,9 +404,12 @@ async def _handle_v2_message(
         local = hub.route_peer_descriptors(route_tag, exclude=session_id)
         remote = await node_mesh.discover(route_tag)
         peers = {item["sessionId"]: item for item in [*local, *remote] if item.get("sessionId") != session_id}
+        bounded_peers = hub.bounded_peer_window(
+            session_id, route_tag, list(peers.values()), config.max_fanout,
+        )
         await send_json_frame(websocket, {
             "protocol": PROTOCOL_VERSIONS["ROUTE_V2"], "type": "PEERS", "inReplyTo": message.get("id"),
-            "payload": {"routeTag": route_tag, "peers": list(peers.values())[: config.max_fanout]},
+            "payload": {"routeTag": route_tag, "peers": bounded_peers},
         })
     elif msg_type == "SIGNAL":
         await _handle_v2_signal(

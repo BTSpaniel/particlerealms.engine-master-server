@@ -12,7 +12,10 @@ is intentionally in-memory only (network plan §6/§43 no-logging policy).
 """
 
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+
+
+V3_ATLAS_ENVELOPE_RESERVE_BYTES = 8192
 
 
 def _env_int(name: str, default: int) -> int:
@@ -99,8 +102,37 @@ class Config:
     public_base_url: str = os.environ.get("PARTICLE_PUBLIC_BASE_URL", "http://127.0.0.1:8080")
     public_ws_url: str = os.environ.get("PARTICLE_PUBLIC_WS_URL", "ws://127.0.0.1:8080/v2/ws")
     public_v1_ws_url: str = os.environ.get("PARTICLE_PUBLIC_V1_WS_URL", "ws://127.0.0.1:8080/v1/ws")
+    public_v3_ws_url: str = os.environ.get("PARTICLE_PUBLIC_V3_WS_URL", "ws://127.0.0.1:8080/v3/ws")
     public_node_ws_url: str = os.environ.get("PARTICLE_PUBLIC_NODE_WS_URL", "ws://127.0.0.1:8080/v2/node")
+    public_state_sse_url: str = os.environ.get(
+        "PARTICLE_PUBLIC_STATE_SSE_URL",
+        f"{os.environ.get('PARTICLE_PUBLIC_BASE_URL', 'http://127.0.0.1:8080').rstrip('/')}/_api/state-channels/v1",
+    )
     advertise_v2: bool = _env_bool("PARTICLE_ADVERTISE_V2", True)
+    # V3 is the standard endpoint. Emergency rollback remains a single false
+    # flag; V1 and V2 stay registered and wire-compatible in either mode.
+    advertise_v3: bool = _env_bool("PARTICLE_ADVERTISE_V3", True)
+    v3_atlas_enabled: bool = _env_bool("PARTICLE_V3_ATLAS_ENABLED", False)
+    v3_atlas_mesh_enabled: bool = _env_bool("PARTICLE_V3_ATLAS_MESH_ENABLED", False)
+    v3_max_atlas_records: int = _env_int("PARTICLE_V3_MAX_ATLAS_RECORDS", 4096)
+    v3_max_atlas_records_per_scope: int = _env_int("PARTICLE_V3_MAX_ATLAS_RECORDS_PER_SCOPE", 32)
+    v3_max_atlas_payload_bytes: int = _env_int("PARTICLE_V3_MAX_ATLAS_PAYLOAD_BYTES", 16384)
+    v3_atlas_max_ttl_seconds: int = _env_int("PARTICLE_V3_ATLAS_MAX_TTL_SECONDS", 300)
+    v3_atlas_rate_burst: int = _env_int("PARTICLE_V3_ATLAS_RATE_BURST", 20)
+    v3_atlas_rate_per_second: float = _env_float("PARTICLE_V3_ATLAS_RATE_PER_SECOND", 2.0)
+    # Standard browser State Channel transport. The service is an ephemeral,
+    # route-authorized SSE/HTTP relay; application authority remains in the
+    # signed/fenced State Channel protocol rather than in this broker.
+    state_sse_enabled: bool = _env_bool("PARTICLE_STATE_SSE", True)
+    state_sse_lease_ttl_seconds: int = _env_int("PARTICLE_STATE_SSE_LEASE_TTL_SECONDS", 60)
+    state_sse_max_channels: int = _env_int("PARTICLE_STATE_SSE_MAX_CHANNELS", 4096)
+    state_sse_messages_per_channel: int = _env_int("PARTICLE_STATE_SSE_MESSAGES_PER_CHANNEL", 2048)
+    state_sse_max_message_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_MESSAGE_BYTES", 262144)
+    state_sse_max_connections: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS", 4096)
+    state_sse_heartbeat_seconds: float = _env_float("PARTICLE_STATE_SSE_HEARTBEAT_SECONDS", 10.0)
+    state_sse_channel_idle_seconds: float = _env_float("PARTICLE_STATE_SSE_CHANNEL_IDLE_SECONDS", 600.0)
+    state_sse_rate_burst: int = _env_int("PARTICLE_STATE_SSE_RATE_BURST", 64)
+    state_sse_rate_per_second: float = _env_float("PARTICLE_STATE_SSE_RATE_PER_SECOND", 16.0)
     network_root_id: str = os.environ.get("PARTICLE_NETWORK_ROOT_ID", "particle-network-root-v1")
     network_root_version: int = _env_int("PARTICLE_NETWORK_ROOT_VERSION", 1)
     network_root_rollback_version: int = _env_int("PARTICLE_NETWORK_ROOT_ROLLBACK_VERSION", 0)
@@ -115,12 +147,27 @@ class Config:
     # TURN REST credentials are derived per admitted identity when a shared
     # secret and URL list are configured. Static JSON remains available for
     # deployments whose TURN provider rotates credentials out of band.
+    # Direct/STUN-only operation must be selected explicitly. When disabled,
+    # configured provider credentials may remain present for rollback but are
+    # never used by the runtime.
+    turn_disabled: bool = _env_bool("PARTICLE_TURN_DISABLED", False)
     turn_servers_json: str = os.environ.get("PARTICLE_TURN_SERVERS_JSON", "[]")
     turn_urls_json: str = os.environ.get("PARTICLE_TURN_URLS_JSON", "[]")
     turn_shared_secret: str = os.environ.get("PARTICLE_TURN_SHARED_SECRET", "")
     turn_shared_secrets_json: str = os.environ.get("PARTICLE_TURN_SHARED_SECRETS_JSON", "[]")
     turn_username_prefix: str = os.environ.get("PARTICLE_TURN_USERNAME_PREFIX", "particle")
     turn_ttl_seconds: int = _env_int("PARTICLE_TURN_TTL_SECONDS", 600)
+    # Cloudflare Realtime TURN uses a backend-only key/token pair to mint
+    # short-lived ICE credentials. A complete pair takes precedence over the
+    # local TURN REST/static providers; a partial pair is rejected at startup.
+    cloudflare_turn_key_id: str = os.environ.get("PARTICLE_CLOUDFLARE_TURN_KEY_ID", "")
+    cloudflare_turn_api_token: str = field(
+        default=os.environ.get("PARTICLE_CLOUDFLARE_TURN_API_TOKEN", ""),
+        repr=False,
+    )
+    cloudflare_turn_timeout_seconds: float = _env_float(
+        "PARTICLE_CLOUDFLARE_TURN_TIMEOUT_SECONDS", 5.0,
+    )
 
     # /metrics is loopback-only unless this bearer token is supplied.
     metrics_token: str = os.environ.get("PARTICLE_METRICS_TOKEN", "")
@@ -186,6 +233,17 @@ class Config:
             "manifest_ttl_seconds": (60, 86_400),
             "admission_ttl_seconds": (10, 3600),
             "turn_ttl_seconds": (60, 86_400),
+            "v3_max_atlas_records": (1, 100_000),
+            "v3_max_atlas_records_per_scope": (1, 1024),
+            "v3_max_atlas_payload_bytes": (256, 1024 * 1024),
+            "v3_atlas_max_ttl_seconds": (10, 3600),
+            "v3_atlas_rate_burst": (1, 100_000),
+            "state_sse_lease_ttl_seconds": (10, 3600),
+            "state_sse_max_channels": (1, 1_000_000),
+            "state_sse_messages_per_channel": (1, 65_536),
+            "state_sse_max_message_bytes": (1024, 8 * 1024 * 1024),
+            "state_sse_max_connections": (1, 100_000),
+            "state_sse_rate_burst": (1, 100_000),
             "node_mesh_replica_count": (1, 8),
             "node_mesh_membership_epoch": (1, 2**31 - 1),
             "node_mesh_max_pending_operations": (1, 100_000),
@@ -205,6 +263,10 @@ class Config:
             "turn_rate_per_second", "turn_global_per_second",
             "signal_global_per_second", "outbound_send_timeout_seconds",
             "message_global_per_second",
+            "v3_atlas_rate_per_second",
+            "state_sse_heartbeat_seconds", "state_sse_channel_idle_seconds",
+            "state_sse_rate_per_second",
+            "cloudflare_turn_timeout_seconds",
         )
         for name in positive:
             value = getattr(self, name)
@@ -224,6 +286,52 @@ class Config:
             raise ValueError("network_root_rollback_version cannot exceed network_root_version")
         if self.signing_key_activates_at > self.signing_key_expires_at:
             raise ValueError("signing key activation cannot be after expiry")
+        if not isinstance(self.turn_disabled, bool):
+            raise ValueError("turn_disabled must be a boolean")
+        cloudflare_key_configured = bool(self.cloudflare_turn_key_id)
+        cloudflare_token_configured = bool(self.cloudflare_turn_api_token)
+        if cloudflare_key_configured != cloudflare_token_configured:
+            raise ValueError(
+                "Cloudflare TURN key ID and API token must be configured together"
+            )
+        if cloudflare_key_configured:
+            if (
+                len(self.cloudflare_turn_key_id) != 32
+                or any(
+                    not (character.isascii() and (character.isalnum() or character in "-_"))
+                    for character in self.cloudflare_turn_key_id
+                )
+            ):
+                raise ValueError("Cloudflare TURN key ID has an invalid format")
+            if (
+                len(self.cloudflare_turn_api_token) != 64
+                or any(
+                    not (character.isascii() and (character.isalnum() or character in "-_"))
+                    for character in self.cloudflare_turn_api_token
+                )
+            ):
+                raise ValueError("Cloudflare TURN API token has an invalid format")
+            if self.turn_ttl_seconds < 300:
+                raise ValueError("Cloudflare TURN TTL must be at least 300 seconds")
+        if not 0.1 <= self.cloudflare_turn_timeout_seconds <= 15:
+            raise ValueError("cloudflare_turn_timeout_seconds must be in 0.1..15")
+        if self.v3_atlas_mesh_enabled and not self.v3_atlas_enabled:
+            raise ValueError("v3_atlas_mesh_enabled requires v3_atlas_enabled")
+        if self.v3_atlas_mesh_enabled and not self.node_mesh_enabled:
+            raise ValueError("v3_atlas_mesh_enabled requires node_mesh_enabled")
+        if not isinstance(self.state_sse_enabled, bool):
+            raise ValueError("state_sse_enabled must be a boolean")
+        if self.state_sse_lease_ttl_seconds > self.route_lease_seconds:
+            raise ValueError("state_sse_lease_ttl_seconds cannot exceed route_lease_seconds")
+        if not self.public_state_sse_url.startswith(("http://", "https://")):
+            raise ValueError("public_state_sse_url must be HTTP(S)")
+        if (
+            self.v3_atlas_enabled
+            and self.v3_max_atlas_payload_bytes * 2 + V3_ATLAS_ENVELOPE_RESERVE_BYTES > self.max_frame_bytes
+        ):
+            raise ValueError(
+                "v3_max_atlas_payload_bytes plus its signed hex envelope must fit max_frame_bytes"
+            )
         if not 1 <= len(self.node_id.encode("utf-8")) <= 128:
             raise ValueError("node_id must contain 1..128 UTF-8 bytes")
         if not 1 <= len(self.network_root_id.encode("utf-8")) <= 128:

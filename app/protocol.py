@@ -21,7 +21,11 @@ PROTOCOL_VERSIONS = {
     "SESSION_V2": "particle-session/2",
     "ROUTE_V2": "particle-route/2",
     "SIGNAL_V2": "particle-signal/2",
+    "SESSION_V3": "particle-session/3",
+    "RENDEZVOUS_V3": "particle-rendezvous/3",
+    "ATLAS_V3": "particle-atlas/3",
     "NODE": "particle-node/1",
+    "STATE_CHANNEL": "particle-state-channel/1",
 }
 
 KNOWN_PROTOCOLS = set(PROTOCOL_VERSIONS.values())
@@ -30,6 +34,7 @@ MESSAGE_TYPES = {
     "HELLO", "PROVE", "ATTACH_ROUTE", "DETACH_ROUTE", "SUBSCRIBE", "UNSUBSCRIBE",
     "DISCOVER", "PEERS", "PUBLISH", "FORWARD", "SIGNAL", "PING", "PONG", "ERROR",
     "CHALLENGE", "SESSION_READY", "SIGNAL_ACK",
+    "RENDEZVOUS", "RENDEZVOUS_ACK",
     "NODE_HELLO", "NODE_STATE", "ROUTE_REGISTER", "ROUTE_REMOVE", "ROUTE_QUERY",
     "ROUTE_RESULT", "SIGNAL_FORWARD", "ACK",
 }
@@ -183,6 +188,75 @@ def validate_v2_message(data: dict) -> None:
             raise ProtocolError("bad-expiry", "payload.expiresAt must be integer epoch seconds")
     elif msg_type in {"ATTACH_ROUTE", "DETACH_ROUTE", "DISCOVER"} and set(payload) != {"routeTag"}:
         raise ProtocolError("bad-payload", f"{msg_type} requires only payload.routeTag")
+
+
+def validate_v3_message(data: dict) -> None:
+    """Validate the additive, opaque V3 rendezvous wire contract."""
+    validate_envelope(data)
+    protocol = data["protocol"]
+    if protocol not in {PROTOCOL_VERSIONS["SESSION_V3"], PROTOCOL_VERSIONS["RENDEZVOUS_V3"]}:
+        raise ProtocolError("wrong-version", "v3 endpoint requires a v3 protocol namespace")
+    payload = data.get("payload") or {}
+    msg_type = data["type"]
+    expected_protocol = {
+        "HELLO": PROTOCOL_VERSIONS["SESSION_V3"],
+        "PROVE": PROTOCOL_VERSIONS["SESSION_V3"],
+        "PING": PROTOCOL_VERSIONS["SESSION_V3"],
+        "ATTACH_ROUTE": PROTOCOL_VERSIONS["RENDEZVOUS_V3"],
+        "DETACH_ROUTE": PROTOCOL_VERSIONS["RENDEZVOUS_V3"],
+        "DISCOVER": PROTOCOL_VERSIONS["RENDEZVOUS_V3"],
+        "RENDEZVOUS": PROTOCOL_VERSIONS["RENDEZVOUS_V3"],
+    }.get(msg_type)
+    if expected_protocol is None or protocol != expected_protocol:
+        raise ProtocolError("wrong-namespace", f"{msg_type} is not valid in protocol namespace {protocol}")
+    if msg_type == "HELLO":
+        if set(payload) != {"grant", "identityKeyHex", "encryptionKeyHex"} or not isinstance(payload.get("grant"), dict):
+            raise ProtocolError("bad-payload", "HELLO payload fields are invalid")
+        _hex_field(payload.get("identityKeyHex"), "payload.identityKeyHex", 65)
+        _hex_field(payload.get("encryptionKeyHex"), "payload.encryptionKeyHex", 65)
+    elif msg_type == "PROVE":
+        if set(payload) != {"signatureHex"}:
+            raise ProtocolError("bad-payload", "PROVE requires only payload.signatureHex")
+        _hex_field(payload.get("signatureHex"), "payload.signatureHex", 64)
+    elif msg_type == "PING" and payload:
+        raise ProtocolError("bad-payload", "PING payload must be empty")
+    elif msg_type in {"ATTACH_ROUTE", "DETACH_ROUTE", "DISCOVER", "RENDEZVOUS"}:
+        route_tag = bounded_text(payload.get("routeTag"), field="payload.routeTag", maximum=64, exact=64)
+        if route_tag != route_tag.lower() or any(ch not in "0123456789abcdef" for ch in route_tag):
+            raise ProtocolError("bad-route-tag", "payload.routeTag must be lowercase SHA-256 hex")
+    if msg_type in {"ATTACH_ROUTE", "DETACH_ROUTE", "DISCOVER"}:
+        if set(payload) != {"routeTag"}:
+            raise ProtocolError("bad-payload", f"{msg_type} requires only payload.routeTag")
+        return
+    if msg_type != "RENDEZVOUS":
+        return
+    expected = {
+        "routeTag", "fromSessionId", "toSessionId", "messageId", "sequence", "expiresAt",
+        "senderKeyId", "senderIdentityKeyHex", "keyId", "encHex", "ciphertextHex", "signatureHex",
+    }
+    if set(payload) != expected:
+        raise ProtocolError("bad-payload", "RENDEZVOUS payload fields are invalid")
+    bounded_text(payload.get("fromSessionId"), field="payload.fromSessionId", maximum=64)
+    bounded_text(payload.get("toSessionId"), field="payload.toSessionId", maximum=64)
+    bounded_text(payload.get("messageId"), field="payload.messageId", maximum=128)
+    bounded_text(payload.get("senderKeyId"), field="payload.senderKeyId", maximum=64, exact=64)
+    bounded_text(payload.get("keyId"), field="payload.keyId", maximum=64, exact=64)
+    _hex_field(payload.get("senderIdentityKeyHex"), "payload.senderIdentityKeyHex", 65)
+    _hex_field(payload.get("encHex"), "payload.encHex", 65)
+    _hex_field(payload.get("signatureHex"), "payload.signatureHex", 64)
+    ciphertext = bounded_text(payload.get("ciphertextHex"), field="payload.ciphertextHex", maximum=96 * 1024)
+    if len(ciphertext) % 2:
+        raise ProtocolError("bad-field", "payload.ciphertextHex must have an even number of hex digits")
+    try:
+        bytes.fromhex(ciphertext)
+    except ValueError as exc:
+        raise ProtocolError("bad-field", "payload.ciphertextHex must be hexadecimal") from exc
+    sequence = payload.get("sequence")
+    expires_at = payload.get("expiresAt")
+    if not isinstance(sequence, int) or isinstance(sequence, bool) or not 0 <= sequence <= 0xFFFFFFFF:
+        raise ProtocolError("bad-sequence", "payload.sequence must be uint32")
+    if not isinstance(expires_at, int) or isinstance(expires_at, bool):
+        raise ProtocolError("bad-expiry", "payload.expiresAt must be integer epoch seconds")
 
 
 def _hex_field(value, field: str, byte_length: int) -> bytes:

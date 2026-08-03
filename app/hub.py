@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import time
 import uuid
@@ -66,6 +67,7 @@ class Hub:
             "outbound_queue": asyncio.Queue(maxsize=self.config.outbound_queue_frames),
             "outbound_bytes": 0,
             "writer_task": None,
+            "discovery_cursors": {},
         }
         self.metrics.increment("sessions_created")
         self.metrics.gauge("active_sessions", len(self.sessions))
@@ -98,6 +100,14 @@ class Hub:
     def set_v2_identity(self, session_id: str, identity_key_hex: str, encryption_key_hex: str) -> None:
         sess = self.sessions[session_id]
         sess["protocol_version"] = 2
+        sess["identity_key_hex"] = identity_key_hex
+        sess["identity_key_id"] = hashlib.sha256(bytes.fromhex(identity_key_hex)).hexdigest()
+        sess["encryption_key_hex"] = encryption_key_hex
+        sess["encryption_key_id"] = hashlib.sha256(bytes.fromhex(encryption_key_hex)).hexdigest()
+
+    def set_v3_identity(self, session_id: str, identity_key_hex: str, encryption_key_hex: str) -> None:
+        sess = self.sessions[session_id]
+        sess["protocol_version"] = 3
         sess["identity_key_hex"] = identity_key_hex
         sess["identity_key_id"] = hashlib.sha256(bytes.fromhex(identity_key_hex)).hexdigest()
         sess["encryption_key_hex"] = encryption_key_hex
@@ -205,6 +215,27 @@ class Hub:
         now = time.monotonic()
         return [sid for sid, expires_at in route.items() if expires_at > now and sid != exclude]
 
+    def has_v3_key_hash_on_route(self, key_hash: str, route_id: str) -> bool:
+        """True only while a proven V3 identity has a live lease on the route."""
+        if not isinstance(key_hash, str) or len(key_hash) != 64:
+            return False
+        route = self.routes.get(route_id)
+        if not route:
+            return False
+        now = time.monotonic()
+        for session_id, expires_at in route.items():
+            session = self.sessions.get(session_id)
+            if (
+                expires_at > now
+                and session is not None
+                and session.get("proven") is True
+                and session.get("protocol_version") == 3
+                and isinstance(session.get("identity_key_id"), str)
+                and hmac.compare_digest(session["identity_key_id"], key_hash)
+            ):
+                return True
+        return False
+
     def route_peer_descriptors(self, route_id: str, exclude: str | None = None) -> list[dict]:
         descriptors = []
         for session_id in self.route_subscribers(route_id, exclude=exclude):
@@ -212,6 +243,56 @@ class Hub:
             if descriptor is not None:
                 descriptors.append(descriptor)
         return descriptors
+
+    def v3_peer_descriptor(self, session_id: str) -> dict | None:
+        sess = self.sessions.get(session_id)
+        if not sess or not sess.get("proven") or sess.get("protocol_version") != 3:
+            return None
+        return {
+            "sessionId": session_id,
+            "identityKeyHex": sess["identity_key_hex"],
+            "identityKeyId": sess["identity_key_id"],
+            "encryptionKeyHex": sess["encryption_key_hex"],
+            "keyId": sess["encryption_key_id"],
+        }
+
+    def v3_route_peer_descriptors(self, route_id: str, exclude: str | None = None) -> list[dict]:
+        descriptors = []
+        for session_id in self.route_subscribers(route_id, exclude=exclude):
+            descriptor = self.v3_peer_descriptor(session_id)
+            if descriptor is not None:
+                descriptors.append(descriptor)
+        return descriptors
+
+    def bounded_peer_window(
+        self,
+        requester_id: str,
+        route_id: str,
+        peers: list[dict],
+        limit: int,
+    ) -> list[dict]:
+        """Return a stable, rotating bounded peer window without starving large routes."""
+        unique = {
+            peer["sessionId"]: peer
+            for peer in peers
+            if isinstance(peer, dict) and isinstance(peer.get("sessionId"), str)
+            and peer["sessionId"] != requester_id
+        }
+        ordered = [unique[session_id] for session_id in sorted(unique)]
+        if len(ordered) <= limit:
+            return ordered
+        session = self.sessions.get(requester_id)
+        if session is None:
+            return ordered[:limit]
+        cursors = session["discovery_cursors"]
+        cursor = cursors.get(route_id)
+        if not isinstance(cursor, int):
+            seed = hashlib.sha256(f"{requester_id}\0{route_id}".encode("utf-8")).digest()
+            cursor = int.from_bytes(seed[:8], "big") % len(ordered)
+        window = [ordered[(cursor + offset) % len(ordered)] for offset in range(limit)]
+        cursors[route_id] = (cursor + limit) % len(ordered)
+        self.metrics.increment("peer_discovery_windows")
+        return window
 
     def prune_routes(self) -> int:
         now = time.monotonic()

@@ -65,6 +65,14 @@ in one maintenance operation. Existing node sockets may reconnect; mismatched
 or stale tokens fail before node-manifest parsing. Do not reuse this token as a
 TURN, metrics, signing-key, or certificate secret.
 
+Release r5 selects `PARTICLE_TURN_DISABLED=false` with managed Cloudflare TURN.
+Its key API token is a separate backend-only secret. Install or rotate it only with the
+Realm Network hidden-prompt helper, which validates and atomically writes the
+complete key-ID/token pair without placing either value in process arguments,
+output, or logs. A partial pair fails startup. With direct mode disabled, the
+managed provider is authoritative while the pair is present, so an upstream
+failure never downgrades to retained coturn/static credentials.
+
 The overlap, monotonic-version, expiry, and offline-root rules follow the
 separation used by The Update Framework without importing a package manager
 or remote federation service into Particle Network.

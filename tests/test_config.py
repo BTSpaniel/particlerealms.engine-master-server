@@ -6,7 +6,7 @@ import math
 
 import pytest
 
-from app.config import Config, _env_bool, _env_float, _env_int
+from app.config import V3_ATLAS_ENVELOPE_RESERVE_BYTES, Config, _env_bool, _env_float, _env_int
 
 
 @pytest.mark.parametrize("overrides", [
@@ -31,6 +31,12 @@ from app.config import Config, _env_bool, _env_float, _env_int
     {"route_lease_seconds": math.nan},
     {"proof_deadline_seconds": math.inf},
     {"manifest_ttl_seconds": -1},
+    {"v3_max_atlas_records": 0},
+    {"v3_max_atlas_records_per_scope": 0},
+    {"v3_max_atlas_payload_bytes": 0},
+    {"v3_atlas_max_ttl_seconds": 1},
+    {"v3_atlas_rate_burst": 0},
+    {"v3_atlas_rate_per_second": math.nan},
     {"node_mesh_replica_count": 9},
     {"node_mesh_max_pending_operations": 0},
     {"node_mesh_max_route_descriptors": 127},
@@ -46,6 +52,28 @@ def test_unsafe_resource_and_lifecycle_limits_fail_fast(overrides):
 def test_outbound_byte_budget_must_hold_a_maximum_frame():
     with pytest.raises(ValueError, match="at least one maximum-sized frame"):
         Config(max_frame_bytes=65_536, outbound_queue_bytes=32_768)
+
+
+@pytest.mark.parametrize("overrides, dependency", [
+    ({"v3_atlas_mesh_enabled": True, "v3_atlas_enabled": False, "node_mesh_enabled": True}, "v3_atlas_enabled"),
+    ({"v3_atlas_mesh_enabled": True, "v3_atlas_enabled": True, "node_mesh_enabled": False}, "node_mesh_enabled"),
+])
+def test_atlas_mesh_dependencies_fail_fast(overrides, dependency):
+    with pytest.raises(ValueError, match=dependency):
+        Config(**overrides)
+
+
+def test_enabled_atlas_payload_and_signed_envelope_must_fit_frame_budget():
+    with pytest.raises(ValueError, match="signed hex envelope"):
+        Config(v3_atlas_enabled=True, max_frame_bytes=1024, v3_max_atlas_payload_bytes=256)
+    payload_bytes = 16_384
+    frame_bytes = payload_bytes * 2 + V3_ATLAS_ENVELOPE_RESERVE_BYTES
+    config = Config(
+        v3_atlas_enabled=True,
+        max_frame_bytes=frame_bytes,
+        v3_max_atlas_payload_bytes=payload_bytes,
+    )
+    assert config.max_frame_bytes == frame_bytes
 
 
 def test_invalid_environment_values_do_not_silently_fall_back(monkeypatch):

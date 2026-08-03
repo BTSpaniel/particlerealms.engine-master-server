@@ -258,10 +258,16 @@ def test_signed_manifest_can_disable_v2_advertisement_without_removing_v1():
     with TestClient(app) as client:
         manifest = client.get("/v2/manifest").json()["payload"]
         status = client.get("/status").json()
-        assert manifest["protocols"] == ["particle-discovery/1"]
+        assert manifest["protocols"] == [
+            "particle-discovery/1",
+            "particle-session/3",
+            "particle-rendezvous/3",
+            "particle-state-channel/1",
+        ]
         assert manifest["endpoints"]["websocketV1"].endswith("/v1/ws")
         assert "websocketV2" not in manifest["endpoints"]
         assert "particle-session/2" not in status["protocols"]
+        assert "particle-session/3" in status["protocols"]
 
 
 def test_metrics_does_not_treat_a_forwarded_proxy_request_as_loopback():

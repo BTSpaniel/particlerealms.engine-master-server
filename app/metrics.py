@@ -94,7 +94,15 @@ def _histogram_boundaries(name: str) -> tuple[float, ...]:
     if "cpu_percent" in name:
         return (5, 10, 25, 50, 80, 100, 200)
     if name.endswith("_seconds"):
-        return (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0)
+        # Sub-100 ms resolution matters for the strict load gate. A lone
+        # 0.1-second bucket can only prove <=100 ms, so a healthy 51 ms sample
+        # is conservatively reported as 100 ms and cannot satisfy <100 ms.
+        # These bounded buckets preserve that threshold while measuring it.
+        return (
+            0.001, 0.005, 0.01, 0.025, 0.05,
+            0.06, 0.07, 0.08, 0.09, 0.095, 0.099, 0.1,
+            0.25, 0.5, 1.0,
+        )
     return (1, 5, 10, 25, 50, 100, 250, 500, 1000)
 
 

@@ -18,6 +18,15 @@ def test_prometheus_samples_use_aggregatable_histograms():
     assert metrics.quantile("event_loop_lag_seconds", 0.99) == 0.5
 
 
+def test_event_loop_histogram_resolves_strict_sub_100ms_gate():
+    metrics = Metrics()
+    metrics.observe("event_loop_lag_seconds", 0.061)
+    rendered = metrics.render_prometheus()
+    assert 'particle_event_loop_lag_seconds_bucket{le="0.06"} 0' in rendered
+    assert 'particle_event_loop_lag_seconds_bucket{le="0.07"} 1' in rendered
+    assert 'particle_event_loop_lag_seconds_bucket{le="0.099"} 1' in rendered
+
+
 def test_runtime_metrics_sampler_records_lag_cpu_and_rss():
     async def run():
         metrics = Metrics()

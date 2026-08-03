@@ -1,4 +1,4 @@
-# Particle Masterserver v2
+# Particle Masterserver V3 (with V2/V1 compatibility)
 
 A standalone Particle-native discovery, admission, encrypted-signaling, TURN
 credential, and trusted-node mesh service. It is a doorway, not gameplay
@@ -21,6 +21,11 @@ automatic downgrade.
 | `/v1/ws` | compatibility | preserved `particle-discovery/1` protocol |
 | `/v2/ws` | public | secure session, opaque route, directed encrypted signaling |
 | `/v2/node` | trusted nodes | `particle-node/1`; deploy behind inbound mTLS enforcement |
+| `POST /v3/state-channels/lease` | admitted V3 route members | signed, short-lived client/authority lease |
+| `GET /_api/state-channels/v1/{channel}/events` | leased clients | SSE intents down to authority or projections/receipts down to clients |
+| `POST /_api/state-channels/v1/{channel}/intents` | leased clients | bounded intents; accepted only while an authority stream is connected |
+| `POST /_api/state-channels/v1/{channel}/messages` | leased authority | projections/receipts; the relay never executes app reducers |
+| `GET /_api/state-channels/v1/{channel}/snapshot` | leased route members | latest ephemeral authoritative projection |
 | `GET /metrics` | loopback/admin token | Prometheus metrics without route/client identifiers |
 
 V2 uses `HELLO(grant, identityKey, encryptionKey) -> CHALLENGE -> PROVE ->
@@ -123,10 +128,15 @@ keys outside the repository.
 | `PARTICLE_NETWORK_ROOT_ROLLBACK_VERSION` | 0 | explicitly authorized rollback revision |
 | `PARTICLE_SIGNING_KEY_ACTIVATES_AT` | 0 | node-key activation epoch seconds |
 | `PARTICLE_SIGNING_KEY_EXPIRES_AT` | 2147483647 | node-key expiry epoch seconds |
+| `PARTICLE_TURN_DISABLED` | false | explicit healthy direct/STUN-only mode; overrides every relay provider and performs no provider I/O |
+| `PARTICLE_CLOUDFLARE_TURN_KEY_ID` | empty | backend-only 32-character Cloudflare Realtime TURN key identifier |
+| `PARTICLE_CLOUDFLARE_TURN_API_TOKEN` | empty | backend-only 64-character TURN-key token; never sent to clients or logged |
+| `PARTICLE_CLOUDFLARE_TURN_TIMEOUT_SECONDS` | 5 | upstream credential-generation deadline, validated from 0.1 to 15 seconds |
 | `PARTICLE_TURN_URLS_JSON` | `[]` | TURN/TURNS URLs for expiring coturn REST credentials |
 | `PARTICLE_TURN_SHARED_SECRET` | empty | coturn `static-auth-secret`, kept outside the repository |
 | `PARTICLE_TURN_SHARED_SECRETS_JSON` | `[]` | overlapping `{id,secret,activatesAt,expiresAt}` TURN secrets for rotation |
 | `PARTICLE_TURN_SERVERS_JSON` | `[]` | static-provider compatibility when REST secret is unset |
+| `PARTICLE_TURN_TTL_SECONDS` | 600 | client credential lifetime; Cloudflare mode requires 300 to 86400 seconds |
 | `PARTICLE_METRICS_TOKEN` | empty | bearer token for non-loopback metrics |
 | `PARTICLE_NODE_MESH_ENABLED` | false | enable trusted maximum-eight-node mesh |
 | `PARTICLE_TRUSTED_NODES_JSON` | `[]` | trusted endpoints, manifests, and pins |
@@ -139,6 +149,71 @@ keys outside the repository.
 | `PARTICLE_NODE_MESH_PROXY_TOKEN` | empty | secret attestation shared only by the mTLS proxy and application |
 | `PARTICLE_READINESS_REQUIRE_TURN` | false | require configured TURN before reporting ready; production example enables it |
 | `PARTICLE_ALLOWED_ORIGINS_JSON` | production origins | allowed browser WS origins |
+| `PARTICLE_PUBLIC_STATE_SSE_URL` | public base + `/_api/state-channels/v1` | signed public SSE/HTTP endpoint advertised to V3 clients |
+| `PARTICLE_STATE_SSE` | true | advertise and serve the standard browser State Channel transport |
+| `PARTICLE_STATE_SSE_LEASE_TTL_SECONDS` | 60 | signed lease lifetime; cannot exceed the live route lease |
+| `PARTICLE_STATE_SSE_MAX_CHANNELS` | 4096 | process-wide ephemeral channel ceiling |
+| `PARTICLE_STATE_SSE_MESSAGES_PER_CHANNEL` | 2048 | bounded replay records retained per live channel |
+| `PARTICLE_STATE_SSE_MAX_MESSAGE_BYTES` | 262144 | maximum intent/projection/receipt HTTP body |
+| `PARTICLE_STATE_SSE_MAX_CONNECTIONS` | 4096 | process-wide SSE subscriber ceiling before proxy limits |
+| `PARTICLE_STATE_SSE_HEARTBEAT_SECONDS` | 10 | idle SSE heartbeat interval |
+| `PARTICLE_STATE_SSE_CHANNEL_IDLE_SECONDS` | 600 | cleanup delay after the final subscriber leaves |
+| `PARTICLE_STATE_SSE_RATE_BURST` | 64 | lease/publish application burst budget |
+| `PARTICLE_STATE_SSE_RATE_PER_SECOND` | 16 | sustained application publish budget |
+
+### Standard State Channel transport
+
+SSE is enabled by default, but it is not an ambient public room. A client must
+first complete the signed V3 `HELLO -> CHALLENGE -> PROVE` flow, attach the
+same opaque route, obtain a `state-channel-sse` admission capability, and sign
+its exact channel/role lease request. Every lease is bound to that device-key
+hash, route tag, channel ID, role, and expiry. Route detachment or session loss
+invalidates it immediately.
+
+The process keeps only a bounded replay window and latest projection in memory.
+It does not run reducers, choose authority, persist Realm data, or turn a static
+Cloudflare Pages upload into a server. Static hosting can ship the browser
+client, while SSE, admission, rendezvous, and TURN still require this origin
+service (or an explicitly implemented equivalent Cloudflare Worker/Durable
+Object deployment).
+
+### TURN provider selection
+
+`PARTICLE_TURN_DISABLED=true` is an explicit direct/STUN-only mode. It takes
+precedence over every configured relay provider, never reads or contacts a
+provider, and makes `/v2/turn` return only the frozen public STUN set with
+`mode: "direct"` and `relayAvailable: false`. Set
+`PARTICLE_READINESS_REQUIRE_TURN=false` with this mode. Peers behind restrictive
+NAT or firewalls may be unable to connect because no relay is available.
+
+Cloudflare Realtime TURN is selected when, and only when, both
+`PARTICLE_CLOUDFLARE_TURN_KEY_ID` and
+`PARTICLE_CLOUDFLARE_TURN_API_TOKEN` are populated. The key ID is exactly 32
+safe ASCII letters, digits, underscores, or hyphens; the token is exactly 64
+characters from the same alphabet. A partial pair fails startup. Once selected,
+Cloudflare is authoritative: an upstream timeout, authentication error, unsafe
+response, or malformed credential fails closed and never falls back to retained
+coturn/static settings. Clear both Cloudflare fields together to deliberately
+return to a legacy provider.
+
+The permanent token stays only in the root-owned systemd environment file. The
+backend calls the fixed
+`https://rtc.live.cloudflare.com/v1/turn/keys/{key-id}/credentials/generate-ice-servers`
+endpoint
+and returns only bounded, short-lived TURN/TURNS credentials to admitted
+clients. It rejects redirects, oversized or duplicate-key JSON, mixed provider
+hosts, and URLs outside the documented Cloudflare allowlist. Browser-blocked
+port 53 URLs and the STUN-only entry are removed; issued coverage must retain
+UDP 3478 and TURN-over-TLS on TCP 443.
+
+The service caps managed credentials at 24 hours even though Cloudflare
+documents a 48-hour provider maximum. The default is ten minutes so clients can
+refresh well before expiry. Cloudflare-managed TURN needs no inbound Pi port,
+router forwarding, public TURN DNS record, certificate, or coturn daemon. See
+[Cloudflare credential generation](https://developers.cloudflare.com/realtime/turn/generate-credentials/)
+and the [service port table](https://developers.cloudflare.com/realtime/turn/).
+Self-hosted coturn and static ICE configuration remain supported when the
+Cloudflare pair is absent.
 
 Generate a node key with:
 
@@ -180,8 +255,12 @@ fallback configuration is separate and unchanged.
 - Raspberry Pi reference: `PI5_SETUP.md`
 - systemd: `systemd/particle-masterserver.service`
 - Cloudflare Tunnel example: `cloudflared/config.yml.example`
+- Direct/STUN-only: explicit rollback/diagnostic mode; no relay credentials,
+  provider request, inbound relay forwarding, or relay availability
+- Cloudflare Realtime TURN: r7 managed relay; credentials stay in the
+  backend environment and outbound HTTPS replaces inbound relay forwarding
 - coturn allocation/bandwidth/peer-network hardening:
-  `coturn/turnserver.conf.example`
+  `coturn/turnserver.conf.example` (optional self-hosted/rollback provider)
 - TLS/mTLS termination: use the dedicated `node-discovery` hostname from the
   nginx example. It requires a trusted client certificate and overwrites both
   `X-SSL-Client-Verify` and `X-Particle-Node-Proxy-Token`; the application
@@ -246,7 +325,7 @@ The origin disables unnecessary HTTP/2 multiplexing; if an operator re-enables
 it, keep nginx patched and configure finite streams/requests per the
 [nginx HTTP/2 module](https://nginx.org/en/docs/http/ngx_http_v2_module.html).
 
-For coturn, configure every active secret from `PARTICLE_TURN_SHARED_SECRETS_JSON`
+For optional coturn, configure every active secret from `PARTICLE_TURN_SHARED_SECRETS_JSON`
 as a coturn REST shared secret during the overlap. `/v2/turn` uses the newest
 active secret and a random per-grant pseudonym, avoiding stable identity material
 in TURN logs. The browser daemon renews admission before refreshing credentials.

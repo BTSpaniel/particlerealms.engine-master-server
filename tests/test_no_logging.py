@@ -4,7 +4,7 @@
 
 """
 Verifies the no-logging / tiny-public-API invariants (network plan §5/§6/§43):
-  - the only public HTTP/WS routes are /healthz, /readyz, /v1/ws
+  - the only public HTTP/WS routes are the explicitly versioned interfaces
   - interactive docs (Swagger/ReDoc/OpenAPI) are disabled
   - the Hub never persists anything to disk (no DB handle, no file writes)
 """
@@ -36,6 +36,12 @@ def test_public_surface_is_exactly_versioned_particle_interfaces():
     assert paths == {
         "/healthz", "/readyz", "/status", "/metrics", "/v1/ws",
         "/v2/manifest", "/v2/admission", "/v2/turn", "/v2/ws", "/v2/node",
+        "/v3/status", "/v3/manifest", "/v3/admission", "/v3/atlas",
+        "/v3/atlas/query", "/v3/ws", "/v3/state-channels/lease",
+        "/_api/state-channels/v1/{channel_id:path}/events",
+        "/_api/state-channels/v1/{channel_id:path}/snapshot",
+        "/_api/state-channels/v1/{channel_id:path}/intents",
+        "/_api/state-channels/v1/{channel_id:path}/messages",
     }, f"unexpected public surface: {paths}"
 
 

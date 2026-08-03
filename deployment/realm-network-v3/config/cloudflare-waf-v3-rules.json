@@ -1,0 +1,46 @@
+{
+  "format": "particle-cloudflare-v3-rule-delta/1",
+  "notes": "Apply these bounded route classes in the existing Cloudflare zone. The tunnel ingress file does not change because its existing hostname catch-all already forwards V3 and its exact /v2/node deny remains first.",
+  "routeClasses": [
+    {
+      "name": "particle-v3-websocket-upgrade",
+      "expression": "http.request.uri.path eq \"/v3/ws\"",
+      "action": "rate_limit_upgrade",
+      "requestsPerMinutePerIp": 30
+    },
+    {
+      "name": "particle-v3-admission",
+      "expression": "http.request.uri.path eq \"/v3/admission\" and http.request.method eq \"POST\"",
+      "action": "rate_limit",
+      "requestsPerMinutePerIp": 120
+    },
+    {
+      "name": "particle-v3-atlas-write-query",
+      "expression": "http.request.uri.path in {\"/v3/atlas\" \"/v3/atlas/query\"} and http.request.method eq \"POST\"",
+      "action": "rate_limit",
+      "requestsPerMinutePerIp": 120
+    },
+    {
+      "name": "particle-v3-state-channel-lease",
+      "expression": "http.request.uri.path eq \"/v3/state-channels/lease\" and http.request.method eq \"POST\"",
+      "action": "rate_limit",
+      "requestsPerMinutePerIp": 120
+    },
+    {
+      "name": "particle-state-channel-http",
+      "expression": "starts_with(http.request.uri.path, \"/_api/state-channels/v1/\") and http.request.method in {\"GET\" \"POST\"}",
+      "action": "rate_limit",
+      "requestsPerMinutePerIp": 1200
+    },
+    {
+      "name": "particle-state-channel-method-boundary",
+      "expression": "starts_with(http.request.uri.path, \"/_api/state-channels/v1/\") and not (http.request.method in {\"GET\" \"POST\" \"OPTIONS\"})",
+      "action": "block"
+    },
+    {
+      "name": "particle-v3-method-boundary",
+      "expression": "starts_with(http.request.uri.path, \"/v3/\") and not (http.request.method in {\"GET\" \"POST\" \"OPTIONS\"})",
+      "action": "block"
+    }
+  ]
+}

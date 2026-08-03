@@ -33,6 +33,7 @@ from .protocol import PROTOCOL_VERSIONS, ProtocolError, validate_v2_message
 from .rate_limits import TokenBucket
 from .strict_json import StrictJsonError, loads_strict
 from .trust import NodeTrust, parse_signed_manifest
+from .v3_atlas import AtlasValidationError, V3AtlasStore
 
 
 @dataclass(frozen=True)
@@ -43,11 +44,19 @@ class TrustedNode:
 
 
 class NodeMesh:
-    def __init__(self, config: Config, hub: Hub, trust: NodeTrust, metrics: Metrics):
+    def __init__(
+        self,
+        config: Config,
+        hub: Hub,
+        trust: NodeTrust,
+        metrics: Metrics,
+        atlas: V3AtlasStore | None = None,
+    ):
         self.config = config
         self.hub = hub
         self.trust = trust
         self.metrics = metrics
+        self.atlas = atlas
         self.trusted = self._parse_trusted_nodes(config.trusted_nodes_json)
         if config.node_id in self.trusted:
             raise ValueError("trusted node list must not include the local node ID")
@@ -164,6 +173,31 @@ class NodeMesh:
     async def remove_local_route(self, route_tag: str, session_id: str) -> None:
         descriptor = {"sessionId": session_id, "nodeId": self.config.node_id}
         await self._replicate("ROUTE_REMOVE", route_tag, descriptor)
+
+    async def publish_atlas(self, record: dict) -> bool:
+        """Replicate one already-validated signed TTL record across trusted links."""
+        if (
+            not self.config.node_mesh_enabled
+            or not self.config.v3_atlas_enabled
+            or not self.config.v3_atlas_mesh_enabled
+            or self.atlas is None
+        ):
+            return False
+        sends = [
+            self._bounded_send(connection, self._message("ATLAS_PUBLISH", {
+                "originNodeId": self.config.node_id,
+                "membershipEpoch": self.config.node_mesh_membership_epoch,
+                "record": record,
+            }))
+            for connection in self.connections.values()
+        ]
+        if not sends:
+            return False
+        results = await asyncio.gather(*sends, return_exceptions=True)
+        delivered = sum(result is True for result in results)
+        self.metrics.increment("node_mesh_atlas_send_failures", len(results) - delivered)
+        self.metrics.increment("node_mesh_atlas_replications", delivered)
+        return delivered > 0
 
     async def _replicate(self, msg_type: str, route_tag: str, descriptor: dict) -> None:
         sends = []
@@ -456,6 +490,28 @@ class NodeMesh:
                 await self._reconcile_membership()
             elif skew > self.config.node_mesh_max_clock_skew_seconds:
                 self.metrics.increment("node_mesh_clock_skew_rejections")
+        elif msg_type == "ATLAS_PUBLISH":
+            if (
+                not self.config.v3_atlas_enabled
+                or not self.config.v3_atlas_mesh_enabled
+                or self.atlas is None
+            ):
+                self.metrics.increment("node_mesh_atlas_disabled_rejections")
+                return
+            if (
+                payload.get("originNodeId") != node_id
+                or payload.get("membershipEpoch") != self.config.node_mesh_membership_epoch
+            ):
+                self.metrics.increment("node_mesh_atlas_epoch_rejections")
+                return
+            record = payload.get("record")
+            expected_key = record.get("issuerPublicKeyHex") if isinstance(record, dict) else ""
+            try:
+                created = self.atlas.publish(record, expected_key_hex=expected_key)
+            except AtlasValidationError:
+                self.metrics.increment("node_mesh_atlas_validation_rejections")
+                return
+            self.metrics.increment("node_mesh_atlas_received" if created else "node_mesh_atlas_duplicates")
 
     def _apply_route_message(self, msg_type: str, route_tag: str, descriptor: dict) -> None:
         session_id = descriptor.get("sessionId")
@@ -569,6 +625,9 @@ class NodeMesh:
         }
 
     async def _bounded_send(self, websocket, data: dict) -> bool:
+        if len(canonical_json_bytes(data)) > self.config.max_frame_bytes:
+            self.metrics.increment("node_mesh_oversized_send_rejections")
+            return False
         lock = self._send_locks.setdefault(id(websocket), asyncio.Lock())
         try:
             async with lock:
@@ -738,7 +797,7 @@ def _valid_node_envelope(value) -> bool:
         and value.get("protocol") == PROTOCOL_VERSIONS["NODE"]
         and value.get("type") in {
             "NODE_HELLO", "NODE_STATE", "ROUTE_REGISTER", "ROUTE_REMOVE",
-            "ROUTE_QUERY", "ROUTE_RESULT", "SIGNAL_FORWARD", "ACK",
+            "ROUTE_QUERY", "ROUTE_RESULT", "SIGNAL_FORWARD", "ACK", "ATLAS_PUBLISH",
         }
         and isinstance(value.get("id"), str)
         and 1 <= len(value["id"]) <= 64

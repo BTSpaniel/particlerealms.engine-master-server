@@ -2,25 +2,418 @@
 #
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
-"""Short-lived TURN REST credentials bound to an admitted client identity."""
+"""Short-lived TURN credentials bound to an admitted client identity."""
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import copy
 import hashlib
 import hmac
+import http.client
 import json
 import secrets
+import socket
+import ssl
+import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Callable, Protocol
 
 from .config import Config
+from .metrics import Metrics
+from .strict_json import StrictJsonError, loads_strict
 
 
-class TurnCredentialIssuer:
-    def __init__(self, config: Config):
+CLOUDFLARE_TURN_HOST = "rtc.live.cloudflare.com"
+CLOUDFLARE_TURN_RESPONSE_BYTES = 32 * 1024
+CLOUDFLARE_TURN_MAX_CONCURRENCY = 8
+CLOUDFLARE_TURN_QUEUE_TIMEOUT_SECONDS = 0.25
+CLOUDFLARE_TURN_CACHE_ENTRIES = 4096
+CLOUDFLARE_TURN_REFRESH_MARGIN_SECONDS = 90
+
+_CLOUDFLARE_STUN_URLS = frozenset({
+    "stun:stun.cloudflare.com:3478",
+    "stun:stun.cloudflare.com:53",
+})
+_CLOUDFLARE_FILTERED_TURN_URLS = frozenset({
+    "turn:turn.cloudflare.com:53?transport=udp",
+})
+_CLOUDFLARE_ALLOWED_TURN_URLS = frozenset({
+    "turn:turn.cloudflare.com:3478?transport=udp",
+    "turn:turn.cloudflare.com:3478?transport=tcp",
+    "turn:turn.cloudflare.com:80?transport=tcp",
+    "turns:turn.cloudflare.com:5349?transport=tcp",
+    "turns:turn.cloudflare.com:443?transport=tcp",
+})
+_DIRECT_STUN_SERVERS = (
+    {"urls": [
+        "stun:stun.cloudflare.com:3478",
+        "stun:stun.l.google.com:19302",
+    ]},
+)
+
+
+class TurnUnavailableError(ValueError):
+    """Raised when the selected TURN provider cannot safely issue credentials."""
+
+
+class TurnProvider(Protocol):
+    async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
+        """Issue credentials for one already-admitted public identity."""
+
+    async def close(self) -> None:
+        """Drain bounded in-flight provider work during application shutdown."""
+
+
+@dataclass(frozen=True)
+class CloudflareTurnHttpResponse:
+    status: int
+    content_type: str
+    body: bytes
+
+
+class CloudflareTurnTransport(Protocol):
+    def generate(
+        self,
+        *,
+        key_id: str,
+        api_token: str,
+        ttl_seconds: int,
+        timeout_seconds: float,
+    ) -> CloudflareTurnHttpResponse:
+        """Perform the fixed Cloudflare credential-generation request."""
+
+
+class CloudflareTurnHttpTransport:
+    """Small fixed-origin HTTPS transport with no redirects, retries, or proxy env."""
+
+    def __init__(
+        self,
+        connection_factory: Callable[..., http.client.HTTPSConnection] | None = None,
+        ssl_context_factory: Callable[[], ssl.SSLContext] = ssl.create_default_context,
+    ) -> None:
+        self._connection_factory = connection_factory or http.client.HTTPSConnection
+        self._ssl_context_factory = ssl_context_factory
+
+    def generate(
+        self,
+        *,
+        key_id: str,
+        api_token: str,
+        ttl_seconds: int,
+        timeout_seconds: float,
+    ) -> CloudflareTurnHttpResponse:
+        path = f"/v1/turn/keys/{key_id}/credentials/generate-ice-servers"
+        body = json.dumps({"ttl": ttl_seconds}, separators=(",", ":")).encode("ascii")
+        connection = None
+        abort_timer = None
+        deadline = time.monotonic() + timeout_seconds
+        try:
+            context = self._ssl_context_factory()
+            if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+                raise TurnUnavailableError("Cloudflare TURN TLS verification is unavailable")
+            connection = self._connection_factory(
+                CLOUDFLARE_TURN_HOST,
+                port=443,
+                timeout=timeout_seconds,
+                context=context,
+            )
+            abort_timer = threading.Timer(
+                timeout_seconds,
+                _abort_https_connection,
+                args=(connection,),
+            )
+            abort_timer.daemon = True
+            abort_timer.start()
+            connection.request(
+                "POST",
+                path,
+                body=body,
+                headers={
+                    "Authorization": f"Bearer {api_token}",
+                    "Content-Type": "application/json",
+                    "Accept": "application/json",
+                },
+            )
+            connection_socket = getattr(connection, "sock", None)
+            if connection_socket is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TurnUnavailableError("Cloudflare TURN request timed out")
+                connection_socket.settimeout(remaining)
+            response = connection.getresponse()
+            if response.status != 201:
+                return CloudflareTurnHttpResponse(
+                    status=response.status,
+                    content_type=response.getheader("Content-Type", ""),
+                    body=b"",
+                )
+            content_length = response.getheader("Content-Length")
+            if content_length is not None:
+                try:
+                    declared_length = int(content_length)
+                except (TypeError, ValueError):
+                    raise TurnUnavailableError("Cloudflare TURN response is invalid") from None
+                if not 0 <= declared_length <= CLOUDFLARE_TURN_RESPONSE_BYTES:
+                    raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            chunks: list[bytes] = []
+            received = 0
+            while received <= CLOUDFLARE_TURN_RESPONSE_BYTES:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TurnUnavailableError("Cloudflare TURN request timed out")
+                connection_socket = getattr(connection, "sock", None)
+                if connection_socket is not None:
+                    connection_socket.settimeout(remaining)
+                chunk = response.read1(min(
+                    4096,
+                    CLOUDFLARE_TURN_RESPONSE_BYTES + 1 - received,
+                ))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                received += len(chunk)
+            response_body = b"".join(chunks)
+            if len(response_body) > CLOUDFLARE_TURN_RESPONSE_BYTES:
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            return CloudflareTurnHttpResponse(
+                status=response.status,
+                content_type=response.getheader("Content-Type", ""),
+                body=response_body,
+            )
+        except TurnUnavailableError:
+            raise
+        except (OSError, TimeoutError, http.client.HTTPException, ssl.SSLError):
+            pass
+        finally:
+            if abort_timer is not None:
+                abort_timer.cancel()
+            if connection is not None:
+                try:
+                    connection.close()
+                except OSError:
+                    pass
+        raise TurnUnavailableError("Cloudflare TURN request failed") from None
+
+
+def _abort_https_connection(connection) -> None:
+    connection_socket = getattr(connection, "sock", None)
+    if connection_socket is not None:
+        try:
+            connection_socket.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    try:
+        connection.close()
+    except OSError:
+        pass
+
+
+@dataclass(frozen=True)
+class _CloudflareCacheEntry:
+    payload: dict
+    refresh_at_monotonic: float
+
+
+class CloudflareTurnProvider:
+    """Managed provider with identity-isolated caching and bounded outbound work."""
+
+    def __init__(
+        self,
+        config: Config,
+        transport: CloudflareTurnTransport | None = None,
+        *,
+        wall_clock: Callable[[], float] = time.time,
+        monotonic_clock: Callable[[], float] = time.monotonic,
+        metrics: Metrics | None = None,
+    ) -> None:
+        self._key_id = config.cloudflare_turn_key_id
+        self._api_token = config.cloudflare_turn_api_token
+        self._ttl_seconds = config.turn_ttl_seconds
+        self._timeout_seconds = config.cloudflare_turn_timeout_seconds
+        self._transport = transport or CloudflareTurnHttpTransport()
+        self._wall_clock = wall_clock
+        self._monotonic_clock = monotonic_clock
+        self._metrics = metrics
+        self._slots = asyncio.Semaphore(CLOUDFLARE_TURN_MAX_CONCURRENCY)
+        self._lock = asyncio.Lock()
+        self._cache: OrderedDict[str, _CloudflareCacheEntry] = OrderedDict()
+        self._inflight: dict[str, asyncio.Task] = {}
+        self._workers: set[asyncio.Task] = set()
+        self._closed = False
+
+    async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
+        cache_key = _identity_cache_key(public_key_hex)
+        request_wall_time = int(self._wall_clock() if now is None else now)
+        request_monotonic = self._monotonic_clock()
+        async with self._lock:
+            if self._closed:
+                raise TurnUnavailableError("Cloudflare TURN provider is closed")
+            self._prune_cache(request_monotonic)
+            cached = self._cache.get(cache_key)
+            if (
+                cached is not None
+                and cached.payload.get("expiresAt", 0)
+                > request_wall_time + CLOUDFLARE_TURN_REFRESH_MARGIN_SECONDS
+            ):
+                self._cache.move_to_end(cache_key)
+                self._metric_increment("cloudflare_turn_cache_hits")
+                return copy.deepcopy(cached.payload)
+            if cached is not None:
+                self._cache.pop(cache_key, None)
+            task = self._inflight.get(cache_key)
+            if task is None:
+                self._metric_increment("cloudflare_turn_cache_misses")
+                task = asyncio.create_task(self._generate_and_cache(
+                    cache_key,
+                    request_wall_time=request_wall_time,
+                    request_monotonic=request_monotonic,
+                ))
+                self._inflight[cache_key] = task
+            else:
+                self._metric_increment("cloudflare_turn_singleflight_joins")
+        return copy.deepcopy(await asyncio.shield(task))
+
+    async def close(self) -> None:
+        async with self._lock:
+            self._closed = True
+            inflight = list(self._inflight.values())
+        if inflight:
+            await asyncio.gather(*inflight, return_exceptions=True)
+        while self._workers:
+            await asyncio.gather(*list(self._workers), return_exceptions=True)
+        async with self._lock:
+            self._cache.clear()
+            self._inflight.clear()
+
+    async def _generate_and_cache(
+        self,
+        cache_key: str,
+        *,
+        request_wall_time: int,
+        request_monotonic: float,
+    ) -> dict:
+        current_task = asyncio.current_task()
+        metric_started = self._monotonic_clock()
+        try:
+            response = await self._request_cloudflare()
+            payload = _parse_cloudflare_response(
+                response,
+                expires_at=request_wall_time + self._ttl_seconds,
+            )
+            refresh_at = (
+                request_monotonic
+                + self._ttl_seconds
+                - CLOUDFLARE_TURN_REFRESH_MARGIN_SECONDS
+            )
+            if refresh_at > request_monotonic:
+                async with self._lock:
+                    if not self._closed:
+                        self._cache[cache_key] = _CloudflareCacheEntry(
+                            payload=copy.deepcopy(payload),
+                            refresh_at_monotonic=refresh_at,
+                        )
+                        self._cache.move_to_end(cache_key)
+                        while len(self._cache) > CLOUDFLARE_TURN_CACHE_ENTRIES:
+                            self._cache.popitem(last=False)
+            self._metric_increment("cloudflare_turn_provider_successes")
+            return payload
+        except (TurnUnavailableError, TypeError, ValueError):
+            self._metric_increment("cloudflare_turn_provider_failures")
+            raise TurnUnavailableError("Cloudflare TURN is unavailable") from None
+        finally:
+            if self._metrics is not None:
+                self._metrics.observe(
+                    "cloudflare_turn_provider_latency_seconds",
+                    max(0.0, self._monotonic_clock() - metric_started),
+                )
+            async with self._lock:
+                if self._inflight.get(cache_key) is current_task:
+                    self._inflight.pop(cache_key, None)
+
+    async def _request_cloudflare(self) -> CloudflareTurnHttpResponse:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout_seconds
+        try:
+            await asyncio.wait_for(
+                self._slots.acquire(),
+                timeout=max(0.001, min(
+                    CLOUDFLARE_TURN_QUEUE_TIMEOUT_SECONDS,
+                    deadline - loop.time(),
+                )),
+            )
+        except asyncio.TimeoutError:
+            self._metric_increment("cloudflare_turn_queue_rejections")
+            raise TurnUnavailableError("Cloudflare TURN request timed out") from None
+
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            self._slots.release()
+            raise TurnUnavailableError("Cloudflare TURN request timed out")
+
+        worker = asyncio.create_task(asyncio.to_thread(
+            self._transport.generate,
+            key_id=self._key_id,
+            api_token=self._api_token,
+            ttl_seconds=self._ttl_seconds,
+            timeout_seconds=remaining,
+        ))
+        self._workers.add(worker)
+        self._metric_increment("cloudflare_turn_provider_requests")
+        try:
+            response = await asyncio.wait_for(asyncio.shield(worker), timeout=remaining)
+        except asyncio.TimeoutError:
+            worker.add_done_callback(self._finish_detached_worker)
+            self._metric_increment("cloudflare_turn_provider_timeouts")
+            raise TurnUnavailableError("Cloudflare TURN request timed out") from None
+        except asyncio.CancelledError:
+            worker.add_done_callback(self._finish_detached_worker)
+            raise
+        except TurnUnavailableError:
+            self._workers.discard(worker)
+            self._slots.release()
+            raise
+        except Exception:
+            self._workers.discard(worker)
+            self._slots.release()
+            raise TurnUnavailableError("Cloudflare TURN request failed") from None
+        else:
+            self._workers.discard(worker)
+            self._slots.release()
+            return response
+
+    def _finish_detached_worker(self, worker: asyncio.Task) -> None:
+        self._workers.discard(worker)
+        self._slots.release()
+        try:
+            worker.result()
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    def _prune_cache(self, current_monotonic: float) -> None:
+        stale = [
+            key for key, entry in self._cache.items()
+            if entry.refresh_at_monotonic <= current_monotonic
+        ]
+        for key in stale:
+            self._cache.pop(key, None)
+
+    def _metric_increment(self, name: str) -> None:
+        if self._metrics is not None:
+            self._metrics.increment(name)
+
+
+class LegacyTurnProvider:
+    """Existing local TURN REST and static ICE behavior, unchanged."""
+
+    def __init__(self, config: Config) -> None:
         self.config = config
 
-    def issue(self, public_key_hex: str, now: int | None = None) -> dict:
+    async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
+        del public_key_hex
         current = int(time.time() if now is None else now)
         expires_at = current + self.config.turn_ttl_seconds
         secret_id, shared_secret = _active_shared_secret(self.config, current)
@@ -46,6 +439,157 @@ class TurnCredentialIssuer:
         if not valid_ice_servers(servers):
             raise ValueError("TURN is unavailable")
         return {"iceServers": servers, "expiresAt": expires_at}
+
+    async def close(self) -> None:
+        return None
+
+
+class DirectStunProvider:
+    """Explicit no-relay provider; never performs outbound provider work."""
+
+    def __init__(self, config: Config) -> None:
+        self._ttl_seconds = config.turn_ttl_seconds
+
+    async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
+        # Admission already binds this request to the public identity. The key
+        # is deliberately not retained because public STUN needs no credential.
+        del public_key_hex
+        current = int(time.time() if now is None else now)
+        return {
+            "iceServers": copy.deepcopy(list(_DIRECT_STUN_SERVERS)),
+            "expiresAt": current + self._ttl_seconds,
+            "relayAvailable": False,
+            "mode": "direct",
+        }
+
+    async def close(self) -> None:
+        return None
+
+
+class TurnCredentialIssuer:
+    def __init__(
+        self,
+        config: Config,
+        cloudflare_transport: CloudflareTurnTransport | None = None,
+        metrics: Metrics | None = None,
+    ) -> None:
+        if config.turn_disabled:
+            self.provider: TurnProvider = DirectStunProvider(config)
+        else:
+            cloudflare_configured = bool(
+                config.cloudflare_turn_key_id and config.cloudflare_turn_api_token
+            )
+            self.provider = (
+                CloudflareTurnProvider(config, cloudflare_transport, metrics=metrics)
+                if cloudflare_configured
+                else LegacyTurnProvider(config)
+            )
+
+    async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
+        return await self.provider.issue(public_key_hex, now)
+
+    async def close(self) -> None:
+        await self.provider.close()
+
+
+def _parse_cloudflare_response(
+    response: CloudflareTurnHttpResponse,
+    *,
+    expires_at: int,
+) -> dict:
+    if response.status != 201:
+        raise TurnUnavailableError("Cloudflare TURN request was rejected")
+    media_type = response.content_type.split(";", 1)[0].strip().lower()
+    if media_type != "application/json":
+        raise TurnUnavailableError("Cloudflare TURN response is invalid")
+    try:
+        decoded = loads_strict(
+            response.body,
+            max_bytes=CLOUDFLARE_TURN_RESPONSE_BYTES,
+            max_depth=6,
+            max_nodes=256,
+            max_string_bytes=1024,
+        )
+    except StrictJsonError:
+        raise TurnUnavailableError("Cloudflare TURN response is invalid") from None
+    if not isinstance(decoded, dict) or set(decoded) != {"iceServers"}:
+        raise TurnUnavailableError("Cloudflare TURN response is invalid")
+    servers = decoded["iceServers"]
+    if not isinstance(servers, list) or not 1 <= len(servers) <= 8:
+        raise TurnUnavailableError("Cloudflare TURN response is invalid")
+
+    authenticated_servers: list[dict] = []
+    authenticated_url_count = 0
+    seen_authenticated_urls: set[str] = set()
+    for server in servers:
+        if not isinstance(server, dict):
+            raise TurnUnavailableError("Cloudflare TURN response is invalid")
+        keys = set(server)
+        if keys not in ({"urls"}, {"urls", "username", "credential"}):
+            raise TurnUnavailableError("Cloudflare TURN response is invalid")
+        urls = server.get("urls")
+        if not isinstance(urls, list) or not 1 <= len(urls) <= 8:
+            raise TurnUnavailableError("Cloudflare TURN response is invalid")
+        if not all(isinstance(url, str) and len(url) <= 256 for url in urls):
+            raise TurnUnavailableError("Cloudflare TURN response is invalid")
+        if len(set(urls)) != len(urls):
+            raise TurnUnavailableError("Cloudflare TURN response is invalid")
+        if keys == {"urls"}:
+            if any(url not in _CLOUDFLARE_STUN_URLS for url in urls):
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            continue
+
+        username = server["username"]
+        credential = server["credential"]
+        if not _valid_cloudflare_credential(username) or not _valid_cloudflare_credential(credential):
+            raise TurnUnavailableError("Cloudflare TURN response is invalid")
+        filtered_urls: list[str] = []
+        for url in urls:
+            if url in _CLOUDFLARE_FILTERED_TURN_URLS:
+                continue
+            if url not in _CLOUDFLARE_ALLOWED_TURN_URLS:
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            filtered_urls.append(url)
+        if filtered_urls:
+            if not {
+                "turn:turn.cloudflare.com:3478?transport=udp",
+                "turns:turn.cloudflare.com:443?transport=tcp",
+            }.issubset(filtered_urls):
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            if any(url in seen_authenticated_urls for url in filtered_urls):
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            seen_authenticated_urls.update(filtered_urls)
+            authenticated_url_count += len(filtered_urls)
+            if authenticated_url_count > 8:
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
+            authenticated_servers.append({
+                "urls": filtered_urls,
+                "username": username,
+                "credential": credential,
+            })
+    if not valid_ice_servers(authenticated_servers):
+        raise TurnUnavailableError("Cloudflare TURN response is invalid")
+    return {"iceServers": authenticated_servers, "expiresAt": expires_at}
+
+
+def _valid_cloudflare_credential(value) -> bool:
+    return bool(
+        isinstance(value, str)
+        and 1 <= len(value.encode("utf-8")) <= 512
+        and all(0x21 <= ord(character) <= 0x7E for character in value)
+    )
+
+
+def _identity_cache_key(public_key_hex: str) -> str:
+    if not isinstance(public_key_hex, str):
+        raise TurnUnavailableError("TURN identity is invalid")
+    try:
+        public_key = bytes.fromhex(public_key_hex)
+    except ValueError as exc:
+        raise TurnUnavailableError("TURN identity is invalid") from exc
+    if len(public_key) != 65 or public_key[0] != 0x04:
+        raise TurnUnavailableError("TURN identity is invalid")
+    return hashlib.sha256(public_key).hexdigest()
 
 
 def _active_shared_secret(config: Config, now: int) -> tuple[str, str]:
