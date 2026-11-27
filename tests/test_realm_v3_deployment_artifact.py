@@ -5,12 +5,14 @@
 from __future__ import annotations
 
 import importlib.util
+from io import BytesIO
 import json
 import os
 import subprocess
 import sys
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -304,6 +306,7 @@ def test_release_builder_emits_verifiable_immutable_archive_without_keys(tmp_pat
     checksum = next((tmp_path / "dist").glob("*.sha256"))
     external_value = json.loads(external.read_text(encoding="utf-8"))
     assert external_value["format"] == common.ARCHIVE_MANIFEST_FORMAT
+    assert external_value["ubuntu2404X86_64Lock"] == "Masterserver/requirements-ubuntu2404-x86_64.lock"
     assert len(external_value["sha256"]) == 64
     assert external_value["clientSourceEvidence"] == common.client_source_evidence()[0]
     assert archive.name in checksum.read_text(encoding="ascii")
@@ -330,9 +333,166 @@ def test_release_builder_emits_verifiable_immutable_archive_without_keys(tmp_pat
         text=True,
     )
     assert verified.returncode == 0, verified.stdout + verified.stderr
+    # Competing source packages on PYTHONPATH must not replace archived helpers.
+    run_bounded = _load("bounded_process").run_bounded
+    import_probe = """
+from importlib import import_module
+from pathlib import Path
+import sys
+root = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root))
+sys.path.insert(0, str(root / 'Masterserver/deployment/realm-network-v3'))
+for name in ('tools.testing_platform.execution', 'tools.tooling.provenance', 'bounded_process', 'wait_ready', 'app.http_deadline'):
+    module = import_module(name)
+    assert Path(module.__file__).resolve().is_relative_to(root), (name, module.__file__)
+print('Archived validation helper imports: PASS')
+"""
+    imported = run_bounded([sys.executable, "-B", "-c", import_probe, str(bundle_root)],
+        cwd=tmp_path, timeout=10, env=dict(os.environ, PYTHONPATH=str(ROOT.parent)))
+    assert imported.returncode == 0, imported.stdout
 
 
-def test_receipt_requires_the_exact_recorded_13_check_chromium_gate():
+@pytest.mark.parametrize(("case", "error"), [
+    ("legacy", None),
+    ("approved", None),
+    ("malformed", "64 lowercase hexadecimal characters"),
+    ("missing", "one nonempty canonical Ubuntu 24.04 lock"),
+    ("alternate-path", "one nonempty canonical Ubuntu 24.04 lock"),
+    ("empty", "one nonempty canonical Ubuntu 24.04 lock"),
+    ("duplicate", "duplicate file record"),
+    ("replacement", "does not match the expected SHA-256"),
+    ("changed-bytes", "release file digest mismatch"),
+    ("duplicate-manifest-property", "release manifest is unreadable: duplicate JSON property"),
+    ("duplicate-receipt-property", "local test receipt is unreadable: duplicate JSON property"),
+    ("nonfinite-receipt-value", "local test receipt is unreadable: non-finite JSON literal"),
+    ("overflowing-receipt-value", "local test receipt is unreadable: non-finite JSON literal"),
+    ("boolean-file-size", "invalid file record"),
+    ("numeric-key-policy", "signing-key policy is missing or invalid"),
+])
+def test_bundle_checks_release_documents_and_optional_ubuntu_lock_pin_without_files(monkeypatch, capsys, case, error):
+    common = _load("release_common")
+    verifier = _load("verify_bundle")
+    root = ROOT / "in-memory-bundle"
+    lock_path = "Masterserver/requirements-ubuntu2404-x86_64.lock"
+    approved_lock = b"sample-package==1.0\n"
+    replacement = b"sample-package==2.0\n"
+    pin = None if case == "legacy" else common.sha256_bytes(approved_lock)
+    if case == "malformed":
+        pin = pin.upper()
+
+    contents = {"Masterserver/app/main.py": b"import json\n"}
+    if case == "alternate-path":
+        contents["Masterserver/requirements.lock"] = approved_lock
+    elif case not in {"legacy", "missing"}:
+        contents[lock_path] = {"empty": b"", "replacement": replacement}.get(case, approved_lock)
+
+    def record(path, data):
+        return {"path": path, "bytes": len(data), "sha256": common.sha256_bytes(data)}
+
+    release_records = [record(path, data) for path, data in contents.items()]
+    if case == "duplicate":
+        release_records.append(record(lock_path, approved_lock))
+    client_records = [record(path, b"") for path in common.CLIENT_SOURCE_EVIDENCE_PATHS]
+    source_digest = common.source_digest(release_records + client_records)
+    receipt = _passing_receipt(common, digest=source_digest, client_records=client_records)
+    contents["TEST-RECEIPT.json"] = json.dumps(receipt).encode()
+    if case == "duplicate-receipt-property":
+        contents["TEST-RECEIPT.json"] = b'{"result":"fail",' + contents["TEST-RECEIPT.json"][1:]
+    elif case == "nonfinite-receipt-value":
+        contents["TEST-RECEIPT.json"] = b'{"durationSeconds":NaN,' + contents["TEST-RECEIPT.json"][1:]
+    elif case == "overflowing-receipt-value":
+        contents["TEST-RECEIPT.json"] = b'{"durationSeconds":1e999,' + contents["TEST-RECEIPT.json"][1:]
+    manifest = {
+        "format": common.RELEASE_MANIFEST_FORMAT,
+        "version": "1-fixture",
+        "physicalPiContacted": False,
+        "persistentKeyPolicy": {"directory": "/etc/particle-masterserver", "includedInArchive": False},
+        "files": release_records + [record("TEST-RECEIPT.json", contents["TEST-RECEIPT.json"])],
+        "releaseSourceDigest": common.source_digest(release_records),
+        "clientSourceDigest": common.source_digest(client_records),
+        "sourceDigest": source_digest,
+        "clientSourceEvidence": client_records,
+    }
+    if case == "boolean-file-size":
+        manifest["files"] = [{**manifest["files"][0], "bytes": True}, *manifest["files"][1:]]
+    elif case == "numeric-key-policy":
+        manifest["persistentKeyPolicy"]["includedInArchive"] = 0
+    contents["RELEASE-MANIFEST.json"] = json.dumps(manifest).encode()
+    if case == "duplicate-manifest-property":
+        contents["RELEASE-MANIFEST.json"] = b'{"version":"0-old",' + contents["RELEASE-MANIFEST.json"][1:]
+    if case == "changed-bytes":
+        contents[lock_path] = replacement
+
+    class MemoryPath(type(Path())):
+        def resolve(self, strict=False):
+            return self
+
+        def is_file(self):
+            return self.relative_to(root).as_posix() in contents
+
+        def is_dir(self):
+            return self.relative_to(root).as_posix() in {".", "Masterserver", "Masterserver/app"}
+
+        def is_symlink(self):
+            return False
+
+        def read_bytes(self):
+            return contents[self.relative_to(root).as_posix()]
+
+        def read_text(self, encoding):
+            return self.read_bytes().decode(encoding)
+
+        def open(self, mode):
+            assert mode == "rb"
+            return BytesIO(self.read_bytes())
+
+        def stat(self):
+            return SimpleNamespace(st_mode=0o100644, st_size=len(self.read_bytes()))
+
+        def rglob(self, pattern):
+            assert pattern == "*"
+            return (self / path for path in contents)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            verifier.verify(MemoryPath(root), "1-fixture", expected_ubuntu_lock_sha256=pin)
+    else:
+        assert verifier.verify(MemoryPath(root), "1-fixture", expected_ubuntu_lock_sha256=pin) == manifest
+
+    if case == "approved":
+        monkeypatch.setattr(verifier, "Path", MemoryPath)
+        monkeypatch.setattr(sys, "argv", ["verify_bundle.py", str(root), "--expected-ubuntu-lock-sha256", pin])
+        assert verifier.main() == 0
+        assert "Ubuntu 24.04 lock SHA-256 verified" in capsys.readouterr().out
+
+    if case in {"duplicate-receipt-property", "nonfinite-receipt-value", "overflowing-receipt-value"}:
+        builder = _load("build_release")
+        with pytest.raises(ValueError, match=error.replace("local test receipt", "test receipt")):
+            builder._load_receipt(MemoryPath(root) / "TEST-RECEIPT.json", source_digest, client_records)
+
+
+@pytest.mark.parametrize("field,value", [
+    ("returnCode", False),
+    ("returnCode", 0.0),
+    ("name", []),
+    ("name", ""),
+])
+def test_receipt_rejects_invalid_command_scalar_types(field, value):
+    common = _load("release_common")
+    client_records = [
+        {"path": path, "bytes": 0, "sha256": common.sha256_bytes(b"")}
+        for path in common.CLIENT_SOURCE_EVIDENCE_PATHS
+    ]
+    digest = common.source_digest(client_records)
+    receipt = _passing_receipt(common, digest=digest, client_records=client_records)
+    receipt["commands"].append({"name": "extra-release-gate", "returnCode": 0})
+    receipt["commands"][-1][field] = value
+
+    with pytest.raises(ValueError, match="invalid|failed"):
+        common.validate_test_receipt(receipt, expected_source_digest=digest, expected_client_records=client_records)
+
+
+def test_receipt_requires_the_exact_recorded_15_check_chromium_gate():
     common = _load("release_common")
     client_records, _ = common.client_source_evidence()
     _, digest = common.current_source_inventory()
@@ -354,8 +514,8 @@ def test_receipt_requires_the_exact_recorded_13_check_chromium_gate():
         command for command in wrong_count["commands"]
         if command["name"] == common.NO_TURN_BROWSER_GATE_NAME
     )
-    gate["output"] = "tests/network/no-turn-browser-test.html: PASSED 12 checks passed\n"
-    with pytest.raises(ValueError, match="exact 13-check"):
+    gate["output"] = "tests/network/no-turn-browser-test.html: PASSED 14 checks passed\n"
+    with pytest.raises(ValueError, match="exact 15-check"):
         common.validate_test_receipt(
             wrong_count,
             expected_source_digest=digest,
@@ -372,7 +532,7 @@ def test_receipt_requires_the_exact_embedded_v3_browser_runtime_gate():
         command for command in receipt["commands"]
         if command["name"] == common.EMBEDDED_RUNTIME_BROWSER_GATE_NAME
     )
-    gate["output"] = "tests/network/particle-network-v3-runtime-test.html: PASSED 28 checks passed\n"
+    gate["output"] = "tests/network/particle-network-v3-runtime-test.html: PASSED 29 checks passed\n"
     with pytest.raises(ValueError, match="embedded V3 browser runtime"):
         common.validate_test_receipt(
             receipt,
@@ -390,7 +550,7 @@ def test_receipt_requires_the_exact_embedded_r7_endpoint_runtime_gate():
         command for command in receipt["commands"]
         if command["name"] == common.ENDPOINT_R7_BROWSER_GATE_NAME
     )
-    gate["output"] = "tests/network/particle-endpoint-r7-runtime-test.html: PASSED 7 R7 endpoint checks passed\n"
+    gate["output"] = "tests/network/particle-endpoint-r7-runtime-test.html: PASSED 10 R7 endpoint checks passed\n"
     with pytest.raises(ValueError, match="embedded R7 endpoint runtime"):
         common.validate_test_receipt(
             receipt,
@@ -449,12 +609,12 @@ def test_changed_client_source_invalidates_its_existing_receipt(tmp_path, monkey
 def test_recorder_marks_missing_required_browser_summary_as_failure(monkeypatch):
     module = _load("record_local_tests")
     monkeypatch.setattr(
-        module.subprocess,
-        "run",
+        module,
+        "run_bounded",
         lambda *args, **kwargs: subprocess.CompletedProcess(
             args[0],
             0,
-            stdout="tests/network/no-turn-browser-test.html: PASSED 12 checks passed\n",
+            stdout="tests/network/no-turn-browser-test.html: PASSED 14 checks passed\n",
             stderr="",
         ),
     )
@@ -579,6 +739,92 @@ def test_post_deploy_smoke_accepts_only_the_explicit_direct_stun_contract(monkey
         module._turn_smoke("http://127.0.0.1:8080")
 
 
+def test_post_deploy_smoke_asks_v3_turn_with_a_fresh_v3_grant(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT.parent))
+    module = _load("scripts/post_deploy_smoke")
+    monkeypatch.setattr(module, "_new_identity", lambda: (None, b"\x04" + b"\x00" * 64))
+    calls = []
+    payload = {
+        "iceServers": [{"urls": ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"]}],
+        "expiresAt": 2_147_483_647,
+        "relayAvailable": False,
+        "mode": "direct",
+    }
+
+    def fake_json(url, *, body=None, expected=200):
+        calls.append((url, body))
+        if url.endswith("/v3/admission"):
+            return {"grant": {"token": "bounded-test-grant"}}
+        return payload
+
+    monkeypatch.setattr(module, "_json", fake_json)
+    manifest = {"payload": {"endpoints": {"turnV3": "https://discovery.example/v3/turn"}}}
+    assert module._v3_turn_smoke("http://127.0.0.1:8080", manifest) == "direct"
+    assert [url for url, _ in calls] == ["http://127.0.0.1:8080/v3/admission", "http://127.0.0.1:8080/v3/turn"]
+    assert calls[0][1]["protocol"] == "particle-session/3"
+    assert calls[1][1] == {"grant": {"token": "bounded-test-grant"}, "publicKeyHex": "04" + "00" * 64}
+    with pytest.raises(RuntimeError, match="does not advertise /v3/turn"):
+        module._v3_turn_smoke("http://127.0.0.1:8080", {"payload": {"endpoints": {}}})
+
+
+def test_cloudflare_settlement_routes_are_bounded_and_preserve_cors_preflight():
+    rules = json.loads(
+        (DEPLOYMENT / "config" / "cloudflare-waf-v3-rules.json").read_text(encoding="utf-8")
+    )
+    by_name = {item["name"]: item for item in rules["routeClasses"]}
+    api, boundary = by_name["particle-settlement-api"], by_name["particle-settlement-method-boundary"]
+    assert api["action"] == "rate_limit" and api["requestsPerMinutePerIp"] == 600
+    assert 'starts_with(http.request.uri.path, "/api/currency/v1/")' in api["expression"]
+    assert boundary["action"] == "block"
+    assert 'http.request.method in {"GET" "POST" "OPTIONS"}' in boundary["expression"]
+
+
+def test_release_carries_the_settlement_code_but_never_a_ledger_or_its_keys(tmp_path):
+    common = _load("release_common")
+    assert "settlement" in common.INCLUDED_TREES
+    assert {"settlement-signing-key.pem", "settlement.json"} <= common.FORBIDDEN_NAMES
+    assert {".sqlite3", ".sqlite3-wal", ".sqlite3-shm", ".db"} <= common.FORBIDDEN_SUFFIXES
+    paths = {common.archive_relative_path(path) for path in common.release_files()}
+    assert "Masterserver/settlement/service.py" in paths and "Masterserver/settlement/migrations.py" in paths
+
+
+def test_cloudflare_v3_turn_route_is_bounded_like_its_application_budget():
+    rules = json.loads(
+        (DEPLOYMENT / "config" / "cloudflare-waf-v3-rules.json").read_text(encoding="utf-8")
+    )
+    turn = {item["name"]: item for item in rules["routeClasses"]}["particle-v3-turn"]
+    assert turn["action"] == "rate_limit"
+    assert turn["requestsPerMinutePerIp"] == 60
+    assert turn["expression"] == 'http.request.uri.path eq "/v3/turn" and http.request.method eq "POST"'
+
+
+@pytest.mark.parametrize(("mode", "settings", "failure"), [
+    ("disabled", "", None),
+    ("cloudflare", "PARTICLE_CLOUDFLARE_TURN_KEY_ID=" + "a" * 32 + "\n"
+                   "PARTICLE_CLOUDFLARE_TURN_API_TOKEN=" + "b" * 64 + "\n", None),
+    ("disabled", "PARTICLE_MAX_FRAME_BYTES=1\n", "max_frame_bytes"),
+    ("cloudflare", "", "requires its key ID and API token"),
+])
+def test_preflight_constructs_and_validates_real_candidate_config(tmp_path, mode, settings, failure):
+    # Execute the installer's actual environment, Config and provider checks in a
+    # fresh interpreter. Config reads environment defaults when its module loads.
+    shell = (DEPLOYMENT / "scripts" / "preflight.sh").read_text(encoding="utf-8")
+    candidate = shell.split('<<\'PY\' || fail "candidate environment or storage policy is invalid"\n', 1)[1]
+    candidate, storage_boundary, _ = candidate.partition("roots, budget, reserve = load_policy(")
+    assert storage_boundary
+    env_file = tmp_path / "particle-masterserver.env"
+    env_file.write_text(settings, encoding="utf-8")
+    environment = {key: value for key, value in os.environ.items() if not key.startswith("PARTICLE_")}
+    result = subprocess.run(
+        [sys.executable, "-IB", "-c", candidate, str(ROOT), str(env_file), mode],
+        env=environment, capture_output=True, text=True, timeout=15, check=False,
+    )
+    if failure is None:
+        assert result.returncode == 0, result.stderr
+    else:
+        assert result.returncode != 0 and failure in result.stderr, result.stderr
+
+
 def test_operator_scripts_are_path_bounded_and_preflight_is_non_mutating():
     preflight = (DEPLOYMENT / "scripts" / "preflight.sh").read_text(encoding="utf-8")
     cutover = (DEPLOYMENT / "scripts" / "cutover.sh").read_text(encoding="utf-8")
@@ -590,7 +836,7 @@ def test_operator_scripts_are_path_bounded_and_preflight_is_non_mutating():
     for forbidden in ("rm -rf", "systemctl stop", "systemctl restart", "mkdir ", "install -d", "mv --", "cp -a", "sed -i", "tee "):
         assert forbidden not in active_preflight
     assert 'CURRENT="/opt/particle-masterserver"' in cutover
-    assert 'STAGE="/opt/.particle-masterserver-stage-$VERSION"' in cutover
+    assert 'STAGE="/opt/particle-masterserver-stage"' in cutover
     assert 'mv -- "$CURRENT" "$BACKUP/app"' in cutover
     assert "PARTICLE_ADVERTISE_V3=true" in (DEPLOYMENT / "config" / "realm-network-v3.env.delta").read_text(encoding="utf-8")
     assert "--rollback-v3-dark" in rollback
@@ -599,9 +845,9 @@ def test_operator_scripts_are_path_bounded_and_preflight_is_non_mutating():
     assert "rm -rf" not in cutover + rollback
     assert "/etc/particle-masterserver" in preflight
     assert "timeout --signal=TERM --kill-after=2s 12s" in preflight
-    assert "urllib.request.ProxyHandler({})" in preflight
-    assert "RejectRedirects" in preflight
-    assert 'set(parameters) != {"transport"}' in preflight
+    assert "CloudflareTurnHttpTransport().generate(" in preflight
+    assert "_parse_cloudflare_response(response," in preflight
+    assert "urllib.request" not in preflight
     assert "managed Cloudflare TURN is authoritative" in preflight
     assert "explicit direct/STUN-only mode selected" in preflight
     assert "--require-cloudflare-turn" not in preflight + cutover

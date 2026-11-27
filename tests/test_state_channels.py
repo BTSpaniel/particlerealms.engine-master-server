@@ -14,6 +14,11 @@ from app.canonical import canonical_json_bytes
 from app.config import Config
 from app.main import create_app
 from app.protocol import PROTOCOL_VERSIONS
+from app.state_channels import (
+    STATE_CHANNEL_MESSAGE_VERSIONS,
+    STATE_CHANNEL_V2_FORMAT,
+    _valid_message,
+)
 
 
 def _identity():
@@ -91,6 +96,7 @@ def test_state_channel_manifest_and_capability_are_enabled_by_default():
         assert v2["protocols"][-1] == PROTOCOL_VERSIONS["STATE_CHANNEL"]
         assert v3["protocols"][-1] == PROTOCOL_VERSIONS["STATE_CHANNEL"]
         assert v3["capabilities"]["stateChannelsSse"] is True
+        assert v3["capabilities"]["stateChannelMessageVersions"] == [2, 1]
         assert v3["endpoints"]["stateChannelSseV1"].endswith("/_api/state-channels/v1")
         assert v3["endpoints"]["stateChannelLeaseV3"].endswith("/v3/state-channels/lease")
 
@@ -116,6 +122,8 @@ def test_state_channel_lease_requires_proven_live_route_and_rejects_replay():
             assert issued.status_code == 200, issued.text
             payload = issued.json()
             assert payload["channelId"] == "realm/ui" and payload["role"] == "client"
+            assert payload["messageVersions"] == [2, 1]
+            assert payload["resumeVersion"] == 1
             replay = _lease(
                 client, app, private_key, public_raw, grant, route_tag, "realm/ui", "client",
                 "state-lease-route-bound",
@@ -165,6 +173,8 @@ def test_state_channel_roles_publish_snapshot_and_fail_closed_without_authority(
         intent = {
             "version": 1, "kind": "intent", "channelId": channel_id,
             "id": "intent-1", "clientId": "client-a", "action": "set", "payload": {"ready": False},
+            "expectedRevision": None, "authorityEpoch": None,
+            "createdAt": int(time.time() * 1000),
         }
         no_authority = client.post(
             f"/_api/state-channels/v1/{channel_id}/intents",
@@ -174,3 +184,69 @@ def test_state_channel_roles_publish_snapshot_and_fail_closed_without_authority(
         assert no_authority.status_code == 409
         assert app.state.metrics.snapshot()["counters"]["state_sse_messages"] == 1
         assert public_raw.hex() not in authority["token"]
+
+
+def test_state_channel_payload_versions_expand_without_relabelling_v1():
+    base = {
+        "kind": "intent",
+        "channelId": "realm/ui",
+        "id": "intent-versioned",
+        "clientId": "client-a",
+        "action": "set",
+        "payload": {"ready": True},
+        "expectedRevision": None,
+        "authorityEpoch": None,
+        "createdAt": int(time.time() * 1000),
+    }
+
+    assert STATE_CHANNEL_MESSAGE_VERSIONS == (2, 1)
+    assert _valid_message({"version": 1, **base}, "realm/ui", {"intent"})
+    assert _valid_message(
+        {"format": STATE_CHANNEL_V2_FORMAT, "version": 2, **base},
+        "realm/ui",
+        {"intent"},
+    )
+    assert not _valid_message({"version": 2, **base}, "realm/ui", {"intent"})
+    assert not _valid_message({"version": 3, **base}, "realm/ui", {"intent"})
+    assert not _valid_message({"version": True, **base}, "realm/ui", {"intent"})
+    assert not _valid_message(
+        {"version": 1, **{key: value for key, value in base.items() if key != "authorityEpoch"}},
+        "realm/ui",
+        {"intent"},
+    )
+
+
+def test_independent_routes_with_identical_channel_ids_cannot_share_snapshots():
+    app = create_app(Config())
+    channel = "realm/private"
+    identity_a, key_a = _identity()
+    identity_b, key_b = _identity()
+    with TestClient(app) as client, client.websocket_connect("/v3/ws") as socket_a, client.websocket_connect("/v3/ws") as socket_b:
+        tokens = []
+        for index, (private, public, socket, route) in enumerate((
+            (identity_a, key_a, socket_a, "a" * 64),
+            (identity_b, key_b, socket_b, "b" * 64),
+        )):
+            _prove_and_attach(client, app, socket, private, public, route)
+            grant = _admit(client, app, public, ["state-channel-sse"])
+            response = _lease(client, app, private, public, grant, route, channel, "authority", f"isolated-channel-lease-{index}")
+            assert response.status_code == 200
+            tokens.append(response.json()["token"])
+        endpoint = f"/_api/state-channels/v1/{channel}"
+        headers_a = {"Authorization": f"Bearer {tokens[0]}", "X-Particle-State-Client": "authority-a"}
+        headers_b = {"Authorization": f"Bearer {tokens[1]}", "X-Particle-State-Client": "authority-b"}
+        projection = {
+            "version": 1, "kind": "projection", "channelId": channel, "id": "private-projection",
+            "projectionKind": "snapshot", "data": {"private": "route-a"}, "revision": 1,
+            "sequence": 1, "authorityId": "host", "authorityEpoch": 1, "causedBy": None,
+            "createdAt": int(time.time() * 1000),
+        }
+        assert client.post(endpoint + "/messages", headers=headers_a, json=projection).status_code == 202
+        assert client.get(endpoint + "/snapshot", headers=headers_b).status_code == 404
+        projection["data"] = {"private": "route-b"}
+        assert client.post(endpoint + "/messages", headers=headers_b, json=projection).status_code == 202
+        assert client.get(endpoint + "/snapshot", headers=headers_a).json()["message"]["data"] == {"private": "route-a"}
+        assert client.get(endpoint + "/snapshot", headers=headers_b).json()["message"]["data"] == {"private": "route-b"}
+        projection.update(projectionKind="merge-patch", data={"constructor": "invalid"})
+        assert client.post(endpoint + "/messages", headers=headers_a, json=projection).status_code == 400
+        assert client.get(endpoint + "/snapshot", headers=headers_a).json()["message"]["data"] == {"private": "route-a"}

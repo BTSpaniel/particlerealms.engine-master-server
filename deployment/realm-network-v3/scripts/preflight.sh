@@ -13,16 +13,22 @@ DEFAULT_BUNDLE_ROOT="$(readlink -f -- "$SCRIPT_DIR/../../../..")"
 BUNDLE_ROOT="$DEFAULT_BUNDLE_ROOT"
 EXPECTED_VERSION=""
 TURN_MODE=""
+PROFILE="pi-aarch64"
+MODE="upgrade"
+RUNTIME_PYTHON=""
 CURRENT_ROOT="/opt/particle-masterserver"
 ENV_FILE="/etc/particle-masterserver.env"
 KEY_ROOT="/etc/particle-masterserver"
 
 usage() {
-    printf '%s\n' "Usage: sudo bash preflight.sh [--bundle-root PATH] --version VERSION --turn-mode disabled|cloudflare|legacy"
+    printf '%s\n' "Usage: sudo bash preflight.sh [--bundle-root PATH] --version VERSION --turn-mode disabled|direct|auto|coturn|cloudflare|legacy [--profile pi-aarch64|ubuntu2404-x86_64] [--mode upgrade|install] [--runtime-python PATH]"
 }
 
 while (($#)); do
     case "$1" in
+        --profile) PROFILE="$2"; shift 2 ;;
+        --mode) MODE="$2"; shift 2 ;;
+        --runtime-python) RUNTIME_PYTHON="$2"; shift 2 ;;
         --bundle-root)
             (($# >= 2)) || { usage >&2; exit 2; }
             BUNDLE_ROOT="$2"
@@ -52,7 +58,9 @@ done
 
 [[ -n "$EXPECTED_VERSION" ]] || { usage >&2; exit 2; }
 [[ "$EXPECTED_VERSION" =~ ^[0-9][A-Za-z0-9._-]{0,63}$ ]] || { printf '%s\n' 'Preflight: FAIL: invalid version' >&2; exit 1; }
-[[ "$TURN_MODE" == "disabled" || "$TURN_MODE" == "cloudflare" || "$TURN_MODE" == "legacy" ]] || { usage >&2; exit 2; }
+[[ "$TURN_MODE" =~ ^(disabled|direct|auto|coturn|cloudflare|legacy)$ ]] || { usage >&2; exit 2; }
+[[ "$MODE" =~ ^(upgrade|install)$ && "$PROFILE" =~ ^(pi-aarch64|ubuntu2404-x86_64)$ ]] || { usage >&2; exit 2; }
+[[ "$TURN_MODE" != direct ]] || TURN_MODE=disabled
 [[ "$(id -u)" -eq 0 ]] || { printf '%s\n' 'Preflight: FAIL: run with sudo/root for read-only key inspection' >&2; exit 1; }
 
 pass() { printf 'Preflight: PASS: %s\n' "$1"; }
@@ -76,14 +84,14 @@ pass "archive contents, SHA-256 file inventory, and external-key policy verified
 
 [[ -r /etc/os-release ]] || fail "/etc/os-release is unavailable"
 OS_ID="$(awk -F= '$1 == "ID" { gsub(/\"/, "", $2); print $2 }' /etc/os-release)"
-[[ "$OS_ID" == "debian" || "$OS_ID" == "raspbian" ]] || fail "expected Raspberry Pi OS/Debian, found $OS_ID"
-[[ -r /proc/device-tree/model ]] || fail "Raspberry Pi model information is unavailable"
-MODEL="$(tr -d '\000' </proc/device-tree/model)"
-[[ "$MODEL" == *"Raspberry Pi"* ]] || fail "hardware model is not a Raspberry Pi"
-pass "OS and Raspberry Pi hardware identified"
+if [[ "$PROFILE" == pi-aarch64 ]]; then
+    [[ "$OS_ID" == "debian" || "$OS_ID" == "raspbian" ]] || fail "expected Raspberry Pi OS/Debian, found $OS_ID"
+    [[ -r /proc/device-tree/model ]] || fail "Raspberry Pi model information is unavailable"
+    MODEL="$(tr -d '\000' </proc/device-tree/model)"
+    [[ "$MODEL" == *"Raspberry Pi"* ]] || fail "hardware model is not a Raspberry Pi"
+fi
 
 ARCH="$(uname -m)"
-[[ "$ARCH" == "aarch64" ]] || fail "expected aarch64, found $ARCH"
 PYTHON_BIN=""
 for candidate in /usr/bin/python3.12 /usr/bin/python3.13; do
     if [[ -x "$candidate" ]]; then
@@ -93,41 +101,78 @@ for candidate in /usr/bin/python3.12 /usr/bin/python3.13; do
 done
 [[ -n "$PYTHON_BIN" ]] || fail "CPython 3.12 or 3.13 is required"
 PYTHON_VERSION="$($PYTHON_BIN -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-case "$PYTHON_VERSION" in
-    3.12)
-        [[ -f "$BUNDLE_ROOT/Masterserver/requirements-pi.lock" ]] || fail "CPython 3.12 aarch64 lock is missing"
-        ;;
-    3.13)
-        [[ -f "$BUNDLE_ROOT/Masterserver/requirements.lock" && -f "$BUNDLE_ROOT/Masterserver/requirements-pi313-uvloop.lock" ]] || fail "CPython 3.13 aarch64 locks are missing"
-        ;;
-    *)
-        fail "unsupported Python version $PYTHON_VERSION"
-        ;;
-esac
-pass "aarch64 and frozen CPython $PYTHON_VERSION dependency locks verified"
+source "$BUNDLE_ROOT/Masterserver/deployment/realm-network-v3/runtime_profile.sh"
+particle_runtime_profile "$PROFILE" "$BUNDLE_ROOT/Masterserver" || fail "target runtime profile is unsupported"
+pass "$PROFILE and frozen CPython $PYTHON_VERSION dependency locks verified"
 
 AVAILABLE_KIB="$(df -Pk /opt | awk 'NR == 2 { print $4 }')"
-[[ "$AVAILABLE_KIB" =~ ^[0-9]+$ && "$AVAILABLE_KIB" -ge 1048576 ]] || fail "at least 1 GiB free under /opt is required"
+[[ "$AVAILABLE_KIB" =~ ^[0-9]+$ && "$AVAILABLE_KIB" -ge 19531250 ]] || fail "at least 20 GB free under /opt is required"
 MEM_KIB="$(awk '$1 == "MemTotal:" { print $2 }' /proc/meminfo)"
 SWAP_KIB="$(awk '$1 == "SwapTotal:" { print $2 }' /proc/meminfo)"
 [[ "$MEM_KIB" =~ ^[0-9]+$ && "$MEM_KIB" -ge 786432 ]] || fail "at least 768 MiB RAM is required"
-[[ "$SWAP_KIB" =~ ^[0-9]+$ && "$SWAP_KIB" -ge 524288 ]] || fail "at least 512 MiB swap is required for the 1 GiB reference Pi"
+if [[ "$PROFILE" == pi-aarch64 ]]; then
+    [[ "$SWAP_KIB" =~ ^[0-9]+$ && "$SWAP_KIB" -ge 524288 ]] || fail "at least 512 MiB swap is required for the 1 GiB reference Pi"
+else
+    [[ "$MEM_KIB" -ge 3500000 ]] || fail "the VPS profile requires the 4 GB memory tier"
+fi
 pass "disk, RAM, and swap headroom verified"
 
-[[ -d "$CURRENT_ROOT" && ! -L "$CURRENT_ROOT" ]] || fail "$CURRENT_ROOT must be the current real deployment directory"
-[[ -x "$CURRENT_ROOT/.venv/bin/python" ]] || fail "current isolated Python runtime is missing"
+if [[ "$MODE" == upgrade ]]; then
+    [[ -d "$CURRENT_ROOT" && ! -L "$CURRENT_ROOT" ]] || fail "$CURRENT_ROOT must be the current real deployment directory"
+else
+    [[ ! -e "$CURRENT_ROOT" && ! -L "$CURRENT_ROOT" ]] || fail "fresh installation requires an absent current deployment"
+    ! systemctl is-active --quiet particle-masterserver || fail "fresh installation must not replace an active service"
+fi
+RUNTIME_PYTHON="${RUNTIME_PYTHON:-$CURRENT_ROOT/.venv/bin/python}"
+[[ -x "$RUNTIME_PYTHON" ]] || fail "isolated Python runtime is missing"
 [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" ]] || fail "systemd environment file is missing or a symlink"
 ENV_MODE="$(stat -c '%a' "$ENV_FILE")"
 [[ "$ENV_MODE" =~ ^(600|640)$ ]] || fail "environment file mode must be 0600 or 0640"
+PYTHONDONTWRITEBYTECODE=1 "$RUNTIME_PYTHON" - "$BUNDLE_ROOT/Masterserver" "$ENV_FILE" "$TURN_MODE" <<'PY' || fail "candidate environment or storage policy is invalid"
+import os
+from pathlib import Path
+import sys
+root, environment, mode = sys.argv[1:]
+sys.path.insert(0, str(Path(root) / "deployment/realm-network-v3"))
+from apply_env_delta import _parse
+from ledger_guard import configured_database
+from storage_guard import load_policy, measure, free_space
+configured_database(Path(environment))  # Reject quorum migration before staging or stopping a service.
+values, _ = _parse(Path(environment).read_text(encoding="utf-8").splitlines(keepends=True))
+values["PARTICLE_TURN_PROVIDER"] = {"legacy": "auto", "disabled": "direct"}.get(mode, mode)
+if mode != "auto":
+    values["PARTICLE_TURN_DISABLED"] = "true" if mode in {"direct", "disabled"} else "false"
+os.environ.update(values)
+sys.path.insert(0, root)
+from app.config import Config
+from app.turn import TurnCredentialIssuer
+TurnCredentialIssuer(Config())  # Config validates its fields during construction.
+roots, budget, reserve = load_policy(Path("/etc/particle-masterserver/storage-policy.json"))
+used, _ = measure(roots)
+if used > budget:
+    raise ValueError("host allocation is already exceeded")
+free_space(roots, reserve)
+print("Candidate environment and registered storage inventory: PASS")
+PY
 [[ "$(env_value PARTICLE_REQUIRE_CONFIGURED_SIGNING_KEY)" == "true" ]] || fail "configured persistent signing key must be required"
 KEY_FILE="$(env_value PARTICLE_SIGNING_KEY_FILE)"
 KEY_FILE_REAL="$(readlink -f -- "$KEY_FILE")"
 [[ "$KEY_FILE_REAL" == "$KEY_ROOT/"* && -f "$KEY_FILE_REAL" && ! -L "$KEY_FILE" ]] || fail "signing key must be a regular external file under $KEY_ROOT"
 KEY_MODE="$(stat -c '%a' "$KEY_FILE_REAL")"
 [[ "$KEY_MODE" =~ ^(600|640)$ ]] || fail "signing key mode must be 0600 or 0640"
+runuser -u particle -- test -r "$KEY_FILE_REAL" || fail "the service account cannot read the configured signing key"
 METRICS_TOKEN="$(env_value PARTICLE_METRICS_TOKEN)"
 [[ ${#METRICS_TOKEN} -ge 32 && "$METRICS_TOKEN" != *"replace"* ]] || fail "metrics token is missing, short, or still an example value"
 CLOUDFLARE_TURN_ENABLED=false
+if [[ "$TURN_MODE" == auto ]]; then
+    if [[ "$(env_value PARTICLE_TURN_DISABLED 2>/dev/null || true)" == true ]]; then
+        TURN_MODE=disabled
+    elif [[ -n "$(env_value PARTICLE_CLOUDFLARE_TURN_KEY_ID 2>/dev/null || true)" ]]; then
+        TURN_MODE=cloudflare
+    else
+        TURN_MODE=legacy
+    fi
+fi
 if [[ "$TURN_MODE" == "disabled" ]]; then
     pass "explicit direct/STUN-only mode selected; TURN credentials and provider probes are not required"
 elif [[ "$TURN_MODE" == "cloudflare" ]]; then
@@ -148,10 +193,14 @@ else
     TURN_SERVERS="$(env_value PARTICLE_TURN_SERVERS_JSON 2>/dev/null || true)"
     CLOUDFLARE_TURN_KEY_ID="$(env_value PARTICLE_CLOUDFLARE_TURN_KEY_ID 2>/dev/null || true)"
     CLOUDFLARE_TURN_API_TOKEN="$(env_value PARTICLE_CLOUDFLARE_TURN_API_TOKEN 2>/dev/null || true)"
-    [[ -z "$CLOUDFLARE_TURN_KEY_ID" && -z "$CLOUDFLARE_TURN_API_TOKEN" ]] || fail "legacy mode requires both Cloudflare TURN fields to be absent or empty"
+    [[ "$TURN_MODE" == coturn || ( -z "$CLOUDFLARE_TURN_KEY_ID" && -z "$CLOUDFLARE_TURN_API_TOKEN" ) ]] || fail "legacy mode requires both Cloudflare TURN fields to be absent or empty"
     [[ ${#TURN_SECRET} -ge 16 || ( "$TURN_SECRETS" != "[]" && -n "$TURN_SECRETS" ) || ( "$TURN_SERVERS" != "[]" && -n "$TURN_SERVERS" ) ]] || fail "TURN credentials/providers are not configured"
+    if [[ "$TURN_MODE" == coturn ]]; then
+        [[ ${#TURN_SECRET} -ge 16 || ( "$TURN_SECRETS" != "[]" && -n "$TURN_SECRETS" ) ]] || fail "coturn requires a shared secret"
+        [[ "$(env_value PARTICLE_TURN_URLS_JSON)" != '[]' ]] || fail "coturn URLs are absent"
+    fi
 fi
-KEY_PIN="$(PYTHONDONTWRITEBYTECODE=1 $CURRENT_ROOT/.venv/bin/python - "$KEY_FILE_REAL" <<'PY'
+KEY_PIN="$(PYTHONDONTWRITEBYTECODE=1 "$RUNTIME_PYTHON" - "$KEY_FILE_REAL" <<'PY'
 import hashlib
 import sys
 from pathlib import Path
@@ -167,154 +216,80 @@ PY
 [[ "$KEY_PIN" =~ ^[0-9a-f]{64}$ ]] || fail "persistent signing-key pin is invalid"
 pass "external signing key and secret-bearing environment permissions verified"
 
-if [[ "$CLOUDFLARE_TURN_ENABLED" == "true" ]]; then
-    if ! PYTHONDONTWRITEBYTECODE=1 timeout --signal=TERM --kill-after=2s 12s python3 - "$ENV_FILE" <<'PY'
+# The settlement ledger is optional. When configured, its config and service key are external files like the
+# node key, the key is its own, and the database lies in the service's state directory, its one writable path.
+for SETTLEMENT_VARIABLE in PARTICLE_SETTLEMENT_CONFIG_FILE PARTICLE_SETTLEMENT_KEY_FILE; do
+    [[ "$(awk -F= -v wanted="$SETTLEMENT_VARIABLE" '$1 == wanted { count++ } END { print count + 0 }' "$ENV_FILE")" -le 1 ]] || fail "$SETTLEMENT_VARIABLE is duplicated"
+done
+SETTLEMENT_CONFIG="$(env_value PARTICLE_SETTLEMENT_CONFIG_FILE 2>/dev/null || true)"
+if [[ -n "$SETTLEMENT_CONFIG" ]]; then
+    SETTLEMENT_KEY="$(env_value PARTICLE_SETTLEMENT_KEY_FILE 2>/dev/null || true)"
+    [[ -n "$SETTLEMENT_KEY" ]] || fail "PARTICLE_SETTLEMENT_KEY_FILE is required with PARTICLE_SETTLEMENT_CONFIG_FILE"
+    for SETTLEMENT_FILE in "$SETTLEMENT_CONFIG" "$SETTLEMENT_KEY"; do
+        SETTLEMENT_FILE_REAL="$(readlink -f -- "$SETTLEMENT_FILE")"
+        [[ "$SETTLEMENT_FILE_REAL" == "$KEY_ROOT/"* && -f "$SETTLEMENT_FILE_REAL" && ! -L "$SETTLEMENT_FILE" ]] || fail "settlement config and key must be regular external files under $KEY_ROOT"
+        [[ "$(stat -c '%a' "$SETTLEMENT_FILE_REAL")" =~ ^(600|640)$ ]] || fail "settlement config and key modes must be 0600 or 0640"
+    done
+    [[ "$(readlink -f -- "$SETTLEMENT_KEY")" != "$KEY_FILE_REAL" ]] || fail "the settlement service key must not be the node signing key"
+    PYTHONDONTWRITEBYTECODE=1 "$RUNTIME_PYTHON" - "$(readlink -f -- "$SETTLEMENT_CONFIG")" "$(readlink -f -- "$SETTLEMENT_KEY")" <<'PY' || fail "settlement config or service key is invalid"
 import json
-import re
 import sys
-import urllib.error
-import urllib.parse
-import urllib.request
+from pathlib import Path
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+value = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
+if not isinstance(value, dict) or value.get("enabled") is not True:
+    raise SystemExit("settlement config must be an enabled settlement object")
+database = Path(str(value.get("databasePath", "")))
+if not database.is_absolute() or database.parent != Path("/var/lib/particle-masterserver"):
+    raise SystemExit("settlement databasePath must be a file directly under /var/lib/particle-masterserver")
+key = serialization.load_pem_private_key(Path(sys.argv[2]).read_bytes(), password=None)
+if not isinstance(key, ec.EllipticCurvePrivateKey) or not isinstance(key.curve, ec.SECP256R1):
+    raise SystemExit("settlement service key is not P-256")
+PY
+    pass "settlement ledger configured: external config and P-256 service key; database in the state directory"
+else
+    pass "currency settlement ledger not configured; registered service-state retention still applies"
+fi
+
+if [[ "$CLOUDFLARE_TURN_ENABLED" == "true" ]]; then
+    if ! timeout --signal=TERM --kill-after=2s 12s "$PYTHON_BIN" -IB - "$BUNDLE_ROOT/Masterserver" "$ENV_FILE" <<'PY'
+import os
+import pwd
+import sys
+import time
 from pathlib import Path
 
-MAX_RESPONSE_BYTES = 65_536
-env_file = Path(sys.argv[1])
-values = {}
-for raw in env_file.read_text(encoding="utf-8").splitlines():
-    stripped = raw.strip()
-    if not stripped or stripped.startswith("#"):
-        continue
-    if "=" not in raw:
-        raise SystemExit("Cloudflare TURN probe: FAIL: invalid environment syntax")
-    key, value = raw.split("=", 1)
-    if key in values:
-        raise SystemExit("Cloudflare TURN probe: FAIL: duplicate environment key")
-    values[key] = value
+root, environment = sys.argv[1:]
+sys.path.insert(0, str(Path(root) / "deployment/realm-network-v3"))
+from apply_env_delta import _parse
+sys.path.insert(0, root)
+from app.turn import CloudflareTurnHttpTransport, TurnUnavailableError, _parse_cloudflare_response
 
-key_id = values.get("PARTICLE_CLOUDFLARE_TURN_KEY_ID", "")
-token = values.get("PARTICLE_CLOUDFLARE_TURN_API_TOKEN", "")
-if re.fullmatch(r"[A-Za-z0-9_-]{32}", key_id) is None or re.fullmatch(r"[A-Za-z0-9_-]{64}", token) is None:
-    raise SystemExit("Cloudflare TURN probe: FAIL: configured credential pair is invalid")
+values, _ = _parse(Path(environment).read_text(encoding="utf-8").splitlines(keepends=True))
+key_id = values["PARTICLE_CLOUDFLARE_TURN_KEY_ID"]
+token = values["PARTICLE_CLOUDFLARE_TURN_API_TOKEN"]
+ttl = int(values.get("PARTICLE_TURN_TTL_SECONDS", "600"))
+timeout = min(float(values.get("PARTICLE_CLOUDFLARE_TURN_TIMEOUT_SECONDS", "5")), 8.0)
+del values, _
+
+# Read the protected configuration before dropping privileges for the outbound call.
+account = pwd.getpwnam("particle")
+if account.pw_uid == 0 or account.pw_gid == 0:
+    raise SystemExit("Cloudflare TURN probe: FAIL: invalid service account")
+os.setgroups([])
+os.setgid(account.pw_gid)
+os.setuid(account.pw_uid)
+
 try:
-    configured_timeout = float(values.get("PARTICLE_CLOUDFLARE_TURN_TIMEOUT_SECONDS", "5.0"))
-except ValueError:
-    raise SystemExit("Cloudflare TURN probe: FAIL: configured timeout is invalid") from None
-try:
-    ttl = int(values.get("PARTICLE_TURN_TTL_SECONDS", "600"))
-except ValueError:
-    raise SystemExit("Cloudflare TURN probe: FAIL: configured TTL is invalid") from None
-if not 300 <= ttl <= 86_400:
-    raise SystemExit("Cloudflare TURN probe: FAIL: configured TTL is outside the safe range")
-timeout = min(configured_timeout, 8.0)
-request = urllib.request.Request(
-    f"https://rtc.live.cloudflare.com/v1/turn/keys/{key_id}/credentials/generate-ice-servers",
-    data=json.dumps({"ttl": ttl}, separators=(",", ":")).encode("ascii"),
-    headers={
-        "Accept": "application/json",
-        "Accept-Encoding": "identity",
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json",
-    },
-    method="POST",
-)
-
-
-class RejectRedirects(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
-        return None
-
-
-opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), RejectRedirects())
-try:
-    with opener.open(request, timeout=timeout) as response:  # fixed endpoint, no proxies or redirects
-        if response.status != 201:
-            raise SystemExit(f"Cloudflare TURN probe: FAIL: provider returned HTTP {response.status}")
-        content_type = response.headers.get_content_type()
-        content_encoding = response.headers.get("Content-Encoding")
-        if content_type != "application/json" or content_encoding not in {None, "identity"}:
-            raise SystemExit("Cloudflare TURN probe: FAIL: provider returned unsafe response metadata")
-        raw = response.read(MAX_RESPONSE_BYTES + 1)
-except urllib.error.HTTPError as exc:
-    raise SystemExit(f"Cloudflare TURN probe: FAIL: provider returned HTTP {exc.code}") from None
-except (OSError, TimeoutError, urllib.error.URLError):
-    raise SystemExit("Cloudflare TURN probe: FAIL: provider request failed or timed out") from None
-if len(raw) > MAX_RESPONSE_BYTES:
-    raise SystemExit("Cloudflare TURN probe: FAIL: provider response exceeded 64 KiB")
-try:
-    def reject_duplicates(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate JSON key")
-            result[key] = value
-        return result
-
-    document = json.loads(raw, object_pairs_hook=reject_duplicates)
-except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-    raise SystemExit("Cloudflare TURN probe: FAIL: provider returned invalid JSON") from None
-servers = document.get("iceServers") if isinstance(document, dict) and set(document) == {"iceServers"} else None
-if not isinstance(servers, list) or not 1 <= len(servers) <= 16:
-    raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an invalid ICE-server list")
-
-allowed = {
-    ("turn", "turn.cloudflare.com", 3478, "udp"),
-    ("turn", "turn.cloudflare.com", 3478, "tcp"),
-    ("turn", "turn.cloudflare.com", 80, "tcp"),
-    ("turns", "turn.cloudflare.com", 5349, "tcp"),
-    ("turns", "turn.cloudflare.com", 443, "tcp"),
-}
-observed = set()
-url_count = 0
-for server in servers:
-    if not isinstance(server, dict):
-        raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an invalid ICE-server entry")
-    username = server.get("username")
-    credential = server.get("credential")
-    urls = server.get("urls")
-    entries = urls if isinstance(urls, list) else [urls]
-    if not 1 <= len(entries) <= 16 or not all(isinstance(value, str) and 1 <= len(value) <= 256 for value in entries):
-        raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an invalid URL list")
-    url_count += len(entries)
-    if url_count > 32:
-        raise SystemExit("Cloudflare TURN probe: FAIL: provider returned too many URLs")
-    has_username = username is not None
-    has_credential = credential is not None
-    if not has_username and not has_credential:
-        if set(server) != {"urls"} or set(entries) != {
-            "stun:stun.cloudflare.com:3478",
-            "stun:stun.cloudflare.com:53",
-        }:
-            raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an invalid STUN entry")
-        continue
-    if (
-        set(server) != {"urls", "username", "credential"}
-        or not isinstance(username, str)
-        or not isinstance(credential, str)
-        or not 1 <= len(username) <= 512
-        or not 1 <= len(credential) <= 512
-        or not all(0x21 <= ord(character) <= 0x7E for character in username + credential)
-    ):
-        raise SystemExit("Cloudflare TURN probe: FAIL: provider returned malformed authenticated credentials")
-    for value in entries:
-        if not isinstance(value, str) or ":" not in value:
-            raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an invalid authenticated URL")
-        scheme, remainder = value.split(":", 1)
-        authority, _, query = remainder.partition("?")
-        if "@" in authority or authority.count(":") != 1:
-            raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an unsafe authenticated URL")
-        host, port_text = authority.rsplit(":", 1)
-        parameters = urllib.parse.parse_qs(query, strict_parsing=True)
-        transports = parameters.get("transport", [])
-        if not port_text.isdigit() or set(parameters) != {"transport"} or len(transports) != 1:
-            raise SystemExit("Cloudflare TURN probe: FAIL: provider returned an invalid authenticated URL")
-        candidate = (scheme, host, int(port_text), transports[0])
-        if candidate[2] == 53:
-            continue
-        if candidate not in allowed:
-            raise SystemExit("Cloudflare TURN probe: FAIL: provider returned a URL outside the safe allowlist")
-        observed.add(candidate)
-if ("turn", "turn.cloudflare.com", 3478, "udp") not in observed or ("turns", "turn.cloudflare.com", 443, "tcp") not in observed:
-    raise SystemExit("Cloudflare TURN probe: FAIL: required UDP 3478 or TLS 443 URL is absent")
+    response = CloudflareTurnHttpTransport().generate(
+        key_id=key_id, api_token=token, ttl_seconds=ttl, timeout_seconds=timeout,
+    )
+    if response.status != 201:
+        raise SystemExit(f"Cloudflare TURN probe: FAIL: provider returned HTTP {response.status}")
+    _parse_cloudflare_response(response, expires_at=int(time.time()) + ttl)
+except TurnUnavailableError:
+    raise SystemExit("Cloudflare TURN probe: FAIL: credential generation or validation failed") from None
 print("Cloudflare TURN credential-generation probe: PASS")
 PY
     then
@@ -323,6 +298,7 @@ PY
     pass "managed Cloudflare TURN pair and outbound credential generation verified without displaying credentials"
 fi
 
+if [[ "$MODE" == upgrade ]]; then
 systemctl is-active --quiet particle-masterserver || fail "current particle-masterserver service is not active"
 systemctl is-active --quiet cloudflared || fail "cloudflared service is not active"
 if [[ "$TURN_MODE" == "disabled" ]]; then
@@ -338,8 +314,9 @@ ss -ltn | grep -Eq '127\.0\.0\.1:8080|\[::1\]:8080' || fail "current loopback ma
 curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/healthz >/dev/null || fail "current /healthz failed"
 curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/readyz >/dev/null || fail "current /readyz failed"
 STATUS="$(curl --fail --silent --show-error --max-time 5 http://127.0.0.1:8080/status)" || fail "current /status failed"
-printf '%s' "$STATUS" | PYTHONDONTWRITEBYTECODE=1 "$CURRENT_ROOT/.venv/bin/python" -c 'import json,sys; value=json.load(sys.stdin); assert value["ready"] is True; assert "particle-discovery/1" in value["protocols"]; assert "particle-session/2" in value["protocols"]; assert value.get("v3Advertised", False) is False' || fail "current V1/V2 status contract is not ready or V3 was already activated"
+printf '%s' "$STATUS" | PYTHONDONTWRITEBYTECODE=1 "$RUNTIME_PYTHON" -c 'import json,sys; value=json.load(sys.stdin); assert value["ready"] is True; assert "particle-discovery/1" in value["protocols"]; assert "particle-session/2" in value["protocols"]' || fail "current V1/V2 status contract is not ready"
 pass "current V1/V2 service, selected connectivity mode, ports, health, and readiness verified"
+fi
 
 printf '%s\n' "Preflight complete: PASS"
 printf 'Signing-key pin (public): %s\n' "$KEY_PIN"

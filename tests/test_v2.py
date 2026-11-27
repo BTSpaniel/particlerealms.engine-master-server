@@ -121,6 +121,11 @@ def test_status_manifest_admission_and_protected_turn_lifecycle():
         assert turn.status_code == 200 and turn.json()["expiresAt"] > int(time.time())
         metrics = client.get("/metrics", headers={"authorization": "Bearer metrics-secret"})
         assert metrics.status_code == 200 and "particle_admissions_issued_total" in metrics.text
+        assert "particle_signature_cache_misses_total 1\n" in metrics.text
+        assert client.post("/v2/turn", json={"grant": grant, "publicKeyHex": public_raw.hex()}).status_code == 200
+        metrics = client.get("/metrics", headers={"authorization": "Bearer metrics-secret"})
+        assert "particle_signature_cache_hits_total 1\n" in metrics.text
+        assert "particle_signature_cache_misses_total 1\n" in metrics.text
 
 
 def test_turn_rest_credentials_are_short_lived_and_identity_bound():

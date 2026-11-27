@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
-"""Additive V3 admission, opaque rendezvous, and bounded Atlas HTTP surface."""
+"""Additive V3 admission, opaque rendezvous, TURN, and bounded Atlas HTTP surface."""
 
 from __future__ import annotations
 
@@ -12,18 +12,20 @@ import hmac
 import time
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
 from .canonical import canonical_json_bytes
 from .config import Config
-from .health import readiness_reasons
+from .health import readiness_reasons, relay_startup_remaining
 from .hub import Hub
-from .metrics import Metrics
+from .metrics import Metrics, V3_HANDLER_COUNTERS
 from .protocol import PROTOCOL_VERSIONS, ProtocolError, validate_v3_message
 from .rate_limits import TokenBucket
 from .session_crypto import generate_challenge, verify_signature
 from .strict_json import StrictJsonError, loads_strict
 from .trust import NodeTrust
-from .v2 import AdmissionLimiter, _bounded_json_request, _is_p256_point, _origin_allowed
+from .turn import TurnCredentialIssuer
+from .v2 import AdmissionLimiter, _bounded_json_request, _is_p256_point, _origin_allowed, create_turn_limiter
 from .v3_atlas import AtlasValidationError, V3AtlasStore
 from .ws_io import receive_text_frame, send_json_frame
 
@@ -35,14 +37,31 @@ def create_v3_router(
     metrics: Metrics,
     node_mesh,
     atlas: V3AtlasStore,
+    turn_issuer: TurnCredentialIssuer | None = None,
+    turn_limiter: AdmissionLimiter | None = None,
+    federation=None,
 ) -> APIRouter:
     router = APIRouter()
+    turn_issuer = turn_issuer or TurnCredentialIssuer(config)
+    turn_limiter = turn_limiter or create_turn_limiter(config)
     admission_limiter = AdmissionLimiter(
         per_client_burst=config.admission_rate_burst,
         per_client_refill=config.admission_rate_per_second,
         global_burst=config.admission_global_burst,
         global_refill=config.admission_global_per_second,
     )
+    # Fixed-cardinality diagnostics expose the actual policy without changing
+    # either bucket. Recreating a router must never reset observed rejections.
+    metrics.increment("v3_admission_rate_rejections", 0)
+    for _, name in V3_HANDLER_COUNTERS:
+        metrics.increment(name, 0)
+    for name, value in (
+        ("per_client_burst", config.admission_rate_burst),
+        ("per_client_refill_per_second", config.admission_rate_per_second),
+        ("global_burst", config.admission_global_burst),
+        ("global_refill_per_second", config.admission_global_per_second),
+    ):
+        metrics.gauge("v3_admission_rate_limit_" + name, value)
     admission_crypto_slots = asyncio.Semaphore(max(1, config.admission_crypto_concurrency))
     atlas_limiter = AdmissionLimiter(
         per_client_burst=config.v3_atlas_rate_burst,
@@ -66,13 +85,14 @@ def create_v3_router(
     @router.get("/v3/status")
     async def v3_status():
         require_v3()
-        reasons = readiness_reasons(hub, config, metrics, trust, node_mesh)
+        reasons = readiness_reasons(hub, config, metrics, trust, node_mesh, federation)
         return {
             "service": "particle-masterserver",
             "version": 3,
             "nodeId": config.node_id,
             "ready": not reasons,
             "readinessReasons": reasons,
+            "relayStartupRemainingSeconds": relay_startup_remaining(federation),
             "stateless": True,
             "atlas": {
                 "enabled": config.v3_atlas_enabled,
@@ -85,7 +105,7 @@ def create_v3_router(
     @router.get("/v3/manifest")
     async def v3_manifest():
         require_v3()
-        return trust.manifest_v3()
+        return JSONResponse(trust.manifest_v3())
 
     @router.post("/v3/admission")
     async def v3_admission(request: Request):
@@ -134,6 +154,33 @@ def create_v3_router(
             "nodeId": config.node_id,
             "manifestHash": manifest_hash,
         }
+
+    @router.post("/v3/turn")
+    async def v3_turn(request: Request):
+        # /v2/turn's ICE configuration for V3 grants: the same issuer and the same per-address budget.
+        require_v3()
+        client_key = request.client.host if request.client else "unknown"
+        if not turn_limiter.allow(client_key):
+            metrics.increment("v3_turn_rate_rejections")
+            raise HTTPException(status_code=429, detail="TURN rate limit exceeded", headers={"Retry-After": "1"})
+        body = await _bounded_json_request(request, config.max_frame_bytes)
+        if set(body) != {"grant", "publicKeyHex"}:
+            raise HTTPException(status_code=400, detail="V3 TURN request fields are invalid")
+        grant = body.get("grant")
+        public_key_hex = body.get("publicKeyHex")
+        if not isinstance(grant, dict) or not isinstance(public_key_hex, str) or not trust.verify_admission_v3(
+            grant, public_key_hex,
+        ):
+            raise HTTPException(status_code=401, detail="valid V3 admission grant required")
+        try:
+            credentials = await turn_issuer.issue(public_key_hex)
+        except (ValueError, TypeError):
+            raise HTTPException(status_code=503, detail="TURN is unavailable", headers={"Retry-After": "1"}) from None
+        if credentials.get("relayAvailable") is False:
+            metrics.increment("v3_direct_ice_configurations_issued")
+        else:
+            metrics.increment("v3_turn_credentials_issued")
+        return credentials
 
     @router.post("/v3/atlas")
     async def atlas_publish(request: Request):
@@ -236,7 +283,7 @@ def create_v3_router(
                     continue
                 await _handle_v3_message(
                     hub, config, trust, metrics, rendezvous_global_limiter,
-                    session_id, websocket, message,
+                    session_id, websocket, message, node_mesh=node_mesh,
                 )
         except asyncio.TimeoutError:
             metrics.increment("v3_proof_timeouts")
@@ -248,6 +295,10 @@ def create_v3_router(
         except WebSocketDisconnect:
             pass
         finally:
+            session = hub.sessions.get(session_id)
+            if session is not None:
+                for route_tag in list(session["routes"]):
+                    await node_mesh.v3.remove(route_tag, session_id)
             hub.remove_session(session_id)
             metrics.increment("v3_sessions_removed")
 
@@ -263,6 +314,7 @@ async def _handle_v3_message(
     session_id: str,
     websocket: WebSocket,
     message: dict,
+    node_mesh=None,
 ) -> None:
     session = hub.sessions[session_id]
     msg_type = message["type"]
@@ -320,6 +372,7 @@ async def _handle_v3_message(
         })
     elif msg_type == "PING":
         if not hub.rate_limiter.check(session_id, "HEARTBEAT"):
+            metrics.increment("v3_rate_rejections")
             await _v3_error(websocket, "rate-limited", "PING rate limit exceeded", message.get("id"))
         else:
             hub.touch_heartbeat(session_id)
@@ -327,41 +380,89 @@ async def _handle_v3_message(
                 "protocol": PROTOCOL_VERSIONS["SESSION_V3"], "type": "PONG", "inReplyTo": message.get("id"),
             })
     elif msg_type == "ATTACH_ROUTE":
-        if not hub.rate_limiter.check(session_id, "ATTACH_ROUTE"):
+        # Authenticated handler admissions only; these are global aggregates,
+        # not proof that a client received its reply or a route stayed live.
+        metrics.increment("v3_attach_attempts")
+        tag = payload["routeTag"]
+        offer = session.get("v3_detached_route")
+        if offer is not None and offer[1] <= time.monotonic():
+            session.pop("v3_detached_route", None)
+            offer = None
+        reentry = bool(offer and offer[0] == tag and tag not in session["routes"]
+                       and hub.rate_limiter.check(session_id, "V3_ROUTE_REENTRY"))
+        if not reentry and not hub.rate_limiter.check(session_id, "ATTACH_ROUTE"):
+            metrics.increment("v3_attach_rate_rejections")
             await _v3_error(websocket, "rate-limited", "ATTACH_ROUTE rate limit exceeded", message.get("id"))
             return
         try:
-            hub.attach_route(session_id, payload["routeTag"])
+            hub.attach_route(session_id, tag)
         except ValueError:
             await _v3_error(websocket, "too-many-routes", "session route limit reached", message.get("id"))
             return
+        if node_mesh is not None and not await node_mesh.v3.register(tag, session_id):
+            hub.detach_route(session_id, tag)
+            await _v3_error(websocket, "capacity", "federated route capacity reached", message.get("id"))
+            return
+        # Commit eligibility only after local and federated admission. A failed
+        # attempt still pays its rate token, and cannot create a live route.
+        if offer is not None and offer[0] == tag:
+            session.pop("v3_detached_route", None)
+        if reentry:
+            metrics.increment("v3_attach_reentry_accepted")
+        else:
+            session["v3_paid_route"] = tag
+        metrics.increment("v3_attach_accepted")
         await send_json_frame(websocket, {
             "protocol": PROTOCOL_VERSIONS["RENDEZVOUS_V3"], "type": "ATTACH_ROUTE", "inReplyTo": message.get("id"),
             "payload": {"routeTag": payload["routeTag"], "ok": True, "leaseSeconds": config.route_lease_seconds},
         })
     elif msg_type == "DETACH_ROUTE":
-        hub.detach_route(session_id, payload["routeTag"])
+        tag = payload["routeTag"]
+        until = 0.0
+        if session.get("v3_paid_route") == tag:
+            session.pop("v3_paid_route")
+            until = min(hub.routes.get(tag, {}).get(session_id, 0.0), time.monotonic() + 15.0)
+        hub.detach_route(session_id, tag)
+        if node_mesh is not None:
+            await node_mesh.v3.remove(tag, session_id)
+        if until > time.monotonic():
+            # One offer per session, never a new offer from a discounted attach.
+            session["v3_detached_route"] = (tag, until)
+            metrics.increment("v3_attach_reentry_offers")
         await send_json_frame(websocket, {
             "protocol": PROTOCOL_VERSIONS["RENDEZVOUS_V3"], "type": "DETACH_ROUTE", "inReplyTo": message.get("id"),
             "payload": {"routeTag": payload["routeTag"], "ok": True},
         })
     elif msg_type == "DISCOVER":
         route_tag = payload["routeTag"]
-        if route_tag not in session["routes"]:
-            await _v3_error(websocket, "not-attached", "attach before discovery", message.get("id"))
-            return
-        peers = hub.bounded_peer_window(
-            session_id,
-            route_tag,
-            hub.v3_route_peer_descriptors(route_tag, exclude=session_id),
-            config.max_fanout,
-        )
+        target = payload.get("targetSessionId")
+        if target is not None:
+            if session.get("protocol_version") != 3 or not hub.route_attachment_is_live(session_id, route_tag):
+                await _v3_error(websocket, "not-attached", "attach before discovery", message.get("id"))
+                return
+            # This capability resolves only sessions owned by this master. An
+            # empty reply says nothing about membership on federated masters.
+            peer = (hub.v3_peer_descriptor(target)
+                    if target != session_id and hub.route_attachment_is_live(target, route_tag) else None)
+            response = {"routeTag": route_tag, "targetSessionId": target, "peers": [peer] if peer is not None else []}
+        else:
+            if route_tag not in session["routes"]:
+                await _v3_error(websocket, "not-attached", "attach before discovery", message.get("id"))
+                return
+            remote = await node_mesh.v3.discover(route_tag) if node_mesh is not None else []
+            peers = hub.bounded_peer_window(
+                session_id,
+                route_tag,
+                hub.v3_route_peer_descriptors(route_tag, exclude=session_id) + remote,
+                config.max_fanout,
+            )
+            response = {"routeTag": route_tag, "peers": peers}
         await send_json_frame(websocket, {
             "protocol": PROTOCOL_VERSIONS["RENDEZVOUS_V3"], "type": "PEERS", "inReplyTo": message.get("id"),
-            "payload": {"routeTag": route_tag, "peers": peers},
+            "payload": response,
         })
     elif msg_type == "RENDEZVOUS":
-        await _handle_v3_rendezvous(hub, config, metrics, global_limiter, session_id, websocket, message)
+        await _handle_v3_rendezvous(hub, config, metrics, global_limiter, session_id, websocket, message, node_mesh=node_mesh)
 
 
 async def _handle_v3_rendezvous(
@@ -372,6 +473,7 @@ async def _handle_v3_rendezvous(
     session_id: str,
     websocket: WebSocket,
     message: dict,
+    node_mesh=None,
 ) -> None:
     payload = message["payload"]
     route_tag = payload["routeTag"]
@@ -408,9 +510,14 @@ async def _handle_v3_rendezvous(
         return
     target_id = payload["toSessionId"]
     target = hub.v3_peer_descriptor(target_id)
+    remote = None
+    if target is None and node_mesh is not None:
+        remote = node_mesh.v3.remote_descriptor(route_tag, target_id)
+        if remote is not None:
+            target = remote["peer"]
     if (
         target is None
-        or target_id not in hub.route_subscribers(route_tag, exclude=session_id)
+        or (remote is None and target_id not in hub.route_subscribers(route_tag, exclude=session_id))
         or not hmac.compare_digest(target["keyId"], payload["keyId"])
     ):
         await _v3_error(websocket, "unknown-recipient", "recipient is unavailable or key binding differs", message.get("id"))
@@ -423,7 +530,7 @@ async def _handle_v3_rendezvous(
         "payload": dict(payload),
     }
     started = time.perf_counter()
-    delivered = await hub.send_session(target_id, outgoing)
+    delivered = await node_mesh.v3.forward(route_tag, target_id, outgoing) if remote is not None else await hub.send_session(target_id, outgoing)
     metrics.observe("v3_rendezvous_seconds", time.perf_counter() - started)
     metrics.increment("v3_rendezvous_deliveries", 1 if delivered else 0)
     await send_json_frame(websocket, {

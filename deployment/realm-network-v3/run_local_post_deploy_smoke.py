@@ -7,20 +7,20 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import socket
 import subprocess
 import sys
 import tempfile
-import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from release_common import REPO_ROOT
+from wait_ready import MAX_READY_SECONDS, wait_ready
+from bounded_process import BoundedProcess, run_bounded
 
 
 MASTERSERVER_ROOT = REPO_ROOT / "Masterserver"
@@ -43,36 +43,26 @@ def _write_signing_key(path: Path) -> None:
     path.chmod(0o600)
 
 
-def _wait_ready(base_url: str, process: subprocess.Popen, timeout: float = 30.0) -> None:
-    deadline = time.monotonic() + timeout
-    last_error: Exception | None = None
-    while time.monotonic() < deadline:
-        if process.poll() is not None:
-            raise RuntimeError(f"ephemeral V3 server exited with code {process.returncode}")
-        try:
-            with urllib.request.urlopen(base_url + "/readyz", timeout=2) as response:  # noqa: S310 - loopback only
-                if response.status == 204:
-                    return
-        except (OSError, urllib.error.URLError) as exc:
-            last_error = exc
-        time.sleep(0.1)
-    raise RuntimeError(f"ephemeral V3 server did not become ready: {last_error}")
+def _wait_ready(base_url: str, process: subprocess.Popen, timeout: float = MAX_READY_SECONDS) -> None:
+    wait_ready(base_url, process=process, timeout=timeout)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Run the full local Realm Network V3 post-cutover smoke")
     parser.add_argument("--duration", type=float, default=6.0)
     parser.add_argument("--timeout", type=float, default=120.0)
+    parser.add_argument("--ready-timeout", type=float, default=MAX_READY_SECONDS)
     args = parser.parse_args()
     if args.duration < 6:
         parser.error("--duration must be at least 6 seconds")
+    if not math.isfinite(args.timeout) or not 0 < args.timeout <= 120 or not math.isfinite(args.ready_timeout) or not 0 < args.ready_timeout <= MAX_READY_SECONDS:
+        parser.error("--timeout must be 1..120 seconds and --ready-timeout positive and at most 210 seconds")
     port = _free_port()
     base_url = f"http://127.0.0.1:{port}"
     websocket_url = f"ws://127.0.0.1:{port}"
     with tempfile.TemporaryDirectory(prefix="realm-v3-post-cutover-smoke-") as temporary:
         temp = Path(temporary)
         key_file = temp / "node-signing-key.pem"
-        log_file = temp / "server.log"
         _write_signing_key(key_file)
         environment = os.environ.copy()
         environment.update({
@@ -91,8 +81,7 @@ def main() -> int:
             "PARTICLE_READINESS_REQUIRE_TURN": "false",
             "PARTICLE_METRICS_TOKEN": "temporary-loopback-metrics-token-32-bytes",
         })
-        with log_file.open("w", encoding="utf-8") as log:
-            process = subprocess.Popen(
+        with BoundedProcess(
                 [
                     sys.executable, "-m", "uvicorn", "app.main:app",
                     "--host", "127.0.0.1", "--port", str(port),
@@ -101,12 +90,11 @@ def main() -> int:
                 ],
                 cwd=MASTERSERVER_ROOT,
                 env=environment,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-            )
+                timeout=args.ready_timeout + args.timeout + 10,
+            ) as process:
             try:
-                _wait_ready(base_url, process)
-                completed = subprocess.run(
+                _wait_ready(base_url, process, args.ready_timeout)
+                completed = run_bounded(
                     [
                         sys.executable, str(SMOKE),
                         "--bundle-root", str(REPO_ROOT),
@@ -119,9 +107,6 @@ def main() -> int:
                     ],
                     cwd=REPO_ROOT,
                     env=environment,
-                    check=False,
-                    capture_output=True,
-                    text=True,
                     timeout=args.timeout,
                 )
                 if completed.stdout:
@@ -129,18 +114,15 @@ def main() -> int:
                 if completed.returncode != 0:
                     if completed.stderr:
                         print(completed.stderr, file=sys.stderr, end="")
-                    log.flush()
-                    print(log_file.read_text(encoding="utf-8"), file=sys.stderr)
+                    print(process.output(), file=sys.stderr)
                     return 1
+                process.check()
                 print("Local post-cutover orchestration: PASS (ephemeral loopback only; no Pi contacted)")
                 return 0
             finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait(timeout=5)
+                process.close()
+                if process.failure:
+                    raise RuntimeError(process.failure)
 
 
 if __name__ == "__main__":

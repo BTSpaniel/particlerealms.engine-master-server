@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 
@@ -20,15 +21,15 @@ RELEASE_MANIFEST_FORMAT = "realm-network-v3-release/2"
 ARCHIVE_MANIFEST_FORMAT = "realm-network-v3-archive-manifest/2"
 NO_TURN_BROWSER_GATE_NAME = "explicit-no-turn-browser-gate"
 NO_TURN_BROWSER_PASS_LINE = (
-    "tests/network/no-turn-browser-test.html: PASSED 13 checks passed"
+    "tests/network/no-turn-browser-test.html: PASSED 15 checks passed"
 )
 EMBEDDED_RUNTIME_BROWSER_GATE_NAME = "embedded-v3-browser-runtime"
 EMBEDDED_RUNTIME_BROWSER_PASS_LINE = (
-    "tests/network/particle-network-v3-runtime-test.html: PASSED 29 checks passed"
+    "tests/network/particle-network-v3-runtime-test.html: PASSED 30 checks passed"
 )
 ENDPOINT_R7_BROWSER_GATE_NAME = "embedded-r7-endpoint-runtime"
 ENDPOINT_R7_BROWSER_PASS_LINE = (
-    "tests/network/particle-endpoint-r7-runtime-test.html: PASSED 8 R7 endpoint checks passed"
+    "tests/network/particle-endpoint-r7-runtime-test.html: PASSED 11 R7 endpoint checks passed"
 )
 REQUIRED_RECEIPT_COMMANDS = frozenset({
     "masterserver-pytest",
@@ -55,13 +56,16 @@ INCLUDED_ROOT_FILES = (
     "requirements.lock",
     "requirements-pi.lock",
     "requirements-pi313-uvloop.lock",
+    "requirements-ubuntu2404-x86_64.lock",
 )
 INCLUDED_TREES = (
     "app",
     "cloudflared",
     "coturn",
     "deployment/realm-network-v3",
+    "deployment/quorum",
     "nginx",
+    "settlement",
     "systemd",
     "tests",
 )
@@ -69,6 +73,12 @@ INCLUDED_NETWORK_TOOLS = (
     "mesh_test.py",
     "run_local_v3_128_gate.py",
     "validate_mesh_evidence.py",
+)
+INCLUDED_VALIDATION_TOOLS = (
+    "tools/testing_platform/__init__.py",
+    "tools/testing_platform/execution.py",
+    "tools/tooling/__init__.py",
+    "tools/tooling/provenance.py",
 )
 CLIENT_SOURCE_EVIDENCE_PATHS = (
     "agi/network/TrainingStateChannel.js",
@@ -83,10 +93,18 @@ CLIENT_SOURCE_EVIDENCE_PATHS = (
     "engine/network/realm/health/index.js",
     "engine/network/stateChannels/MeshStateChannelTransport.js",
     "engine/network/stateChannels/SseStateChannelTransport.js",
+    "engine/network/stateChannels/StateChannelFederationProof.js",
     "engine/network/stateChannels/StateChannelTransportResolver.js",
     "engine/network/stateChannels/StateChannelAuthorityCoordinator.js",
     "engine/network/daemon/ParticleNetworkDaemon.js",
     "engine/network/daemon/ParticleNetworkPreferredDaemon.js",
+    "engine/network/realm/currency/CurrencyContracts.js",
+    "engine/network/realm/currency/CurrencyNetworks.js",
+    "engine/network/realm/currency/CometBftFinality.js",
+    "engine/network/realm/currency/QuorumWire.js",
+    "engine/network/realm/currency/SupplyReport.js",
+    "engine/contribution/BlastContributionAdapter.js",
+    "engine/contribution/BlastContributionWorker.js",
     "engine/network/chunks/ChunkTransport.js",
     "engine/network/chunks/ChunkCache.js",
     "engine/network/chunks/SwarmFetchCoordinator.js",
@@ -98,27 +116,62 @@ CLIENT_SOURCE_EVIDENCE_PATHS = (
     "engine/network/dht/DhtMessages.js",
     "engine/network/dht/DhtTransport.js",
     "engine/network/routes/MasterServerList.js",
+    "engine/collab/CollabCore.js",
     "engine/collab/CollabSignal.js",
+    "tests/network/collab-particle-discovery.test.mjs",
     "tests/network/no-turn-browser-test.html",
     "tests/network/particle-network-v3-runtime-test.html",
     "tests/network/particle-network-v3-runtime-test.js",
     "tests/network/particle-endpoint-r7-runtime-test.html",
     "tests/network/particle-endpoint-r7-runtime-test.js",
     "tests/network/realm/realm-syscall-contracts.test.js",
+    "tests/network/full-os-smoke-sources.json",
+    "tests/network/full-os-smoke.js",
+    "tests/network/os-app-smoke.js",
+    "tests/network/securemesh-cache-lifecycle.test.mjs",
     "tests/network/run_realm_browser_tests.py",
+    "tests/network/run_local_v3_browser_gate.py",
+    "tests/state-channel-sse-recovery-test.html",
+    "tests/state-channel-sse-recovery-test.js",
+    "tests/state-channel-federation-proof-test.js",
+    "tests/resource-contribution.html",
+    "tests/resource-contribution.test.js",
+    "tests/network/realm/currency-contracts.test.html",
+    "tests/network/realm/currency-contracts.test.js",
+    "tests/kernel/currency-service.html",
+    "tests/kernel/currency-service.test.js",
+    "tests/kernel/currency-cross-ledger.html",
+    "tests/kernel/currency-cross-ledger.test.js",
+    "tests/kernel/currency-networks.html",
+    "tests/kernel/currency-networks.test.js",
+    "tests/kernel/currency-test-console.js",
+    "tests/kernel/cometbft-finality.html",
+    "tests/kernel/cometbft-finality.test.js",
     "webgpu-os/drivers/EmbeddedParticleNode.js",
     "webgpu-os/drivers/NetworkDriver.js",
     "webgpu-os/drivers/RealmNetworkFeatureFlags.js",
     "webgpu-os/kernel/Syscalls.js",
+    "webgpu-os/kernel/CurrencyService.js",
+    "webgpu-os/kernel/ContributionService.js",
+    "webgpu-os/kernel/ResourceContributionController.js",
+    "webgpu-os/kernel/CurrencyRecoveryStore.js",
+    "webgpu-os/kernel/CurrencyCrossLedger.js",
+    "webgpu-os/factory/apps/chatroom/index.js",
+    "webgpu-os/factory/apps/chatroom/social/KeyAgreement.js",
+    "webgpu-os/factory/apps/wallet/WalletApp.js",
+    "webgpu-os/factory/apps/wallet/CrossLedgerPanel.js",
     "webgpu-os/factory/apps/network-manager/NetworkManagerApp.js",
 )
 IGNORED_PARTS = {"__pycache__", ".pytest_cache", ".venv", "dist"}
-FORBIDDEN_SUFFIXES = {".key", ".p12", ".pfx", ".jks"}
+# A settlement ledger and its WAL never enter an archive; they live under the service's state directory.
+FORBIDDEN_SUFFIXES = {".key", ".p12", ".pfx", ".jks", ".db", ".sqlite", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm"}
 FORBIDDEN_NAMES = {
     ".env",
     "node-signing-key.pem",
     "node-mesh-client-key.pem",
     "evidence-witness.pem",
+    "settlement-signing-key.pem",
+    "settlement.json",
 }
 PRIVATE_KEY_MARKERS = (
     b"-----BEGIN PRIVATE KEY-----",
@@ -213,6 +266,11 @@ def release_files() -> tuple[Path, ...]:
         if not path.is_file():
             raise FileNotFoundError(f"required release test tool is missing: {path}")
         selected.add(path)
+    for name in INCLUDED_VALIDATION_TOOLS:
+        path = REPO_ROOT / name
+        if not path.is_file():
+            raise FileNotFoundError(f"required validation process-owner source is missing: {path}")
+        selected.add(path)
     result = tuple(sorted((path for path in selected if _eligible(path)), key=archive_relative_path))
     if not result:
         raise RuntimeError("release file set is empty")
@@ -299,6 +357,33 @@ def current_source_inventory() -> tuple[list[dict[str, int | str]], str]:
     return records, source_digest(records)
 
 
+def read_release_object(path: Path, label: str) -> dict:
+    """Read an unambiguous release document without external dependencies."""
+    def unique_object(pairs):
+        value = dict(pairs)
+        if len(value) != len(pairs):
+            raise ValueError("duplicate JSON property")
+        return value
+
+    def reject_constant(_token):
+        raise ValueError("non-finite JSON literal")
+
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            reject_constant(token)
+        return value
+
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object,
+                           parse_constant=reject_constant, parse_float=finite_float)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError(f"{label} is unreadable: {exc}") from exc
+    if type(value) is not dict:
+        raise ValueError(f"{label} must be a JSON object")
+    return value
+
+
 def validate_test_receipt(
     value: object,
     *,
@@ -313,9 +398,11 @@ def validate_test_receipt(
     if not isinstance(commands, list) or not commands or not all(isinstance(item, dict) for item in commands):
         raise ValueError("test receipt command evidence is invalid")
     names = [item.get("name") for item in commands]
+    if any(type(name) is not str or not name for name in names):
+        raise ValueError("test receipt command name is invalid")
     if len(names) != len(set(names)) or not REQUIRED_RECEIPT_COMMANDS.issubset(names):
         raise ValueError("test receipt is missing unique required release gates")
-    if any(item.get("returnCode") != 0 for item in commands):
+    if any(type(item.get("returnCode")) is not int or item["returnCode"] != 0 for item in commands):
         raise ValueError("test receipt contains a failed release gate")
     no_turn_gate = next(
         (item for item in commands if item.get("name") == NO_TURN_BROWSER_GATE_NAME),
@@ -326,7 +413,7 @@ def validate_test_receipt(
         or no_turn_gate.get("requiredOutput") != NO_TURN_BROWSER_PASS_LINE
         or NO_TURN_BROWSER_PASS_LINE not in str(no_turn_gate.get("output", "")).splitlines()
     ):
-        raise ValueError("test receipt lacks the exact 13-check no-TURN Chromium evidence")
+        raise ValueError("test receipt lacks the exact 15-check no-TURN Chromium evidence")
     embedded_runtime_gate = next(
         (item for item in commands if item.get("name") == EMBEDDED_RUNTIME_BROWSER_GATE_NAME),
         None,

@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import random
 import ssl
 import time
 import uuid
@@ -34,6 +35,8 @@ from .rate_limits import TokenBucket
 from .strict_json import StrictJsonError, loads_strict
 from .trust import NodeTrust, parse_signed_manifest
 from .v3_atlas import AtlasValidationError, V3AtlasStore
+from .v3_federation import V3Federation, V3_NODE_MESSAGES
+from .node_rpc import NODE_RPC_MESSAGE, NodeRpc
 
 
 @dataclass(frozen=True)
@@ -76,6 +79,8 @@ class NodeMesh:
         self._send_locks: dict[int, asyncio.Lock] = {}
         self._has_quorum = not config.node_mesh_enabled or len(self._membership_nodes) == 1
         self._started = False
+        self.v3 = V3Federation(self)
+        self.rpc = NodeRpc(self)
 
     @staticmethod
     def _parse_trusted_nodes(raw: str) -> dict[str, TrustedNode]:
@@ -141,6 +146,8 @@ class NodeMesh:
                 future.cancel()
         self._pending_queries.clear()
         self._pending_acks.clear()
+        await self.rpc.stop()
+        self.v3.stop()
         self._route_registry.clear()
         self._route_descriptor_count = 0
         self._session_nodes.clear()
@@ -336,7 +343,10 @@ class NodeMesh:
             except Exception:
                 self.metrics.increment("node_mesh_connection_failures")
             if not self._stopping:
-                await asyncio.sleep(delay)
+                # Sample inside the capped interval, rather than clipping a
+                # symmetric draw: clipping would synchronize retries at 30 s.
+                # This network-only jitter never changes RPC or lease clocks.
+                await asyncio.sleep(random.uniform(delay * 0.8, min(30.0, delay * 1.2)))
                 delay = min(30.0, delay * 2.0)
 
     async def _connection_loop(self, node_id: str, websocket) -> None:
@@ -409,6 +419,12 @@ class NodeMesh:
             return
         msg_type = message.get("type")
         payload = message["payload"]
+        if msg_type == NODE_RPC_MESSAGE:
+            await self.rpc.handle(node_id, payload)
+            return
+        if msg_type in V3_NODE_MESSAGES:
+            await self.v3.handle(node_id, websocket, msg_type, payload)
+            return
         if msg_type in {"ROUTE_REGISTER", "ROUTE_REMOVE"}:
             route_tag = payload.get("routeTag")
             descriptor = payload.get("descriptor")
@@ -538,7 +554,7 @@ class NodeMesh:
                 route = {}
                 self._route_registry[route_tag] = route
             if key not in route:
-                if self._route_descriptor_count >= self.config.node_mesh_max_route_descriptors:
+                if self._route_descriptor_count + len(self.v3.records) >= self.config.node_mesh_max_route_descriptors:
                     self.metrics.increment("node_mesh_descriptor_capacity_rejections")
                     if not route:
                         self._route_registry.pop(route_tag, None)
@@ -568,6 +584,7 @@ class NodeMesh:
             if session.get("proven") and session.get("protocol_version") == 2:
                 for route_tag in list(session["routes"]):
                     await self.register_local_route(route_tag, session_id)
+        await self.v3.rebalance()
         self.metrics.increment("node_mesh_rebalances")
 
     async def _query_owner(self, connection, route_tag: str) -> list[dict]:
@@ -630,11 +647,11 @@ class NodeMesh:
             return False
         lock = self._send_locks.setdefault(id(websocket), asyncio.Lock())
         try:
-            async with lock:
-                await asyncio.wait_for(
-                    _send_json(websocket, data),
-                    timeout=self.config.node_mesh_ack_timeout_seconds,
-                )
+            # Contention is part of the send budget, not an unbounded wait
+            # before the socket timeout begins.
+            async with asyncio.timeout(self.config.node_mesh_ack_timeout_seconds):
+                async with lock:
+                    await _send_json(websocket, data)
             return True
         except Exception:
             return False
@@ -643,7 +660,7 @@ class NodeMesh:
         return {self.config.node_id, *self.trusted}
 
     def _pending_operation_count(self) -> int:
-        return len(self._pending_queries) + len(self._pending_acks)
+        return len(self._pending_queries) + len(self._pending_acks) + len(self.v3.pending) + len(self.rpc.calls) + len(self.rpc.workers)
 
     def _descriptor_is_current(self, descriptor: dict) -> bool:
         expires_at = descriptor.get("expiresAt")
@@ -795,10 +812,10 @@ def _valid_node_envelope(value) -> bool:
         isinstance(value, dict)
         and set(value) == {"protocol", "type", "id", "payload"}
         and value.get("protocol") == PROTOCOL_VERSIONS["NODE"]
-        and value.get("type") in {
+        and value.get("type") in ({
             "NODE_HELLO", "NODE_STATE", "ROUTE_REGISTER", "ROUTE_REMOVE",
             "ROUTE_QUERY", "ROUTE_RESULT", "SIGNAL_FORWARD", "ACK", "ATLAS_PUBLISH",
-        }
+        } | V3_NODE_MESSAGES | {NODE_RPC_MESSAGE})
         and isinstance(value.get("id"), str)
         and 1 <= len(value["id"]) <= 64
         and isinstance(value.get("payload"), dict)

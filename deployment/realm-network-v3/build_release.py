@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
-"""Build a deterministic, checksummed Realm Network V3 Pi handoff archive."""
+"""Build a deterministic, checksummed Realm Network V3 Pi/VPS handoff archive."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from release_common import (
     archive_relative_path,
     client_source_evidence,
     current_source_inventory,
+    read_release_object,
     release_source_inventory,
     release_files,
     sha256_bytes,
@@ -36,12 +37,8 @@ def _load_receipt(
     expected_digest: str,
     expected_client_records: list[dict[str, int | str]],
 ) -> dict:
-    try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise ValueError(f"test receipt is unreadable: {exc}") from exc
     return validate_test_receipt(
-        value,
+        read_release_object(path, "test receipt"),
         expected_source_digest=expected_digest,
         expected_client_records=expected_client_records,
     )
@@ -79,7 +76,7 @@ def _tar_bytes(root: Path, release_name: str) -> bytes:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Build the immutable Realm Network V3 Pi archive")
+    parser = argparse.ArgumentParser(description="Build the immutable Realm Network V3 Pi/VPS archive")
     parser.add_argument("--version", required=True)
     parser.add_argument("--test-receipt", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -100,7 +97,9 @@ def main() -> int:
         raise ValueError("combined source inventory is internally inconsistent")
     receipt = _load_receipt(args.test_receipt, digest, client_records)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="realm-network-v3-release-") as temporary:
+    # Keep simultaneous staging and archive growth inside the admitted output
+    # root instead of silently creating a second tree in the system temp area.
+    with tempfile.TemporaryDirectory(prefix=".release-stage-", dir=args.output_dir) as temporary:
         staging = Path(temporary) / release_name
         staging.mkdir()
         for source in release_files():
@@ -168,6 +167,7 @@ def main() -> int:
             "Masterserver/requirements.lock",
             "Masterserver/requirements-pi313-uvloop.lock",
         ],
+        "ubuntu2404X86_64Lock": "Masterserver/requirements-ubuntu2404-x86_64.lock",
     }
     manifest_path.write_text(json.dumps(external_manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     sums_path.write_text(f"{archive_hash}  {archive_path.name}\n", encoding="ascii")

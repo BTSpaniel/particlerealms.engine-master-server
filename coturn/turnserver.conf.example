@@ -7,7 +7,7 @@
 # resulting file mode 0600. The relay-port range must also be allowed by the
 # host firewall/NAT.
 listening-port=3478
-tls-listening-port=5349
+tls-listening-port=443
 min-port=49152
 max-port=49407
 
@@ -15,16 +15,24 @@ realm=turn.example.com
 server-name=turn.example.com
 use-auth-secret
 static-auth-secret=replace-with-the-particle-turn-rest-secret
+# Rotation: install the next secret as a second static-auth-secret line and
+# restart the relay before activating it in PARTICLE_TURN_SHARED_SECRETS_JSON.
+# Retain the old line until its last issued credential TTL plus clock-skew
+# allowance has elapsed. Removing it early invalidates established clients.
+userdb=/var/lib/particle-turn/turnserver.sqlite3
+pidfile=/var/lib/particle-turn/turnserver.pid
 fingerprint
 stale-nonce=600
 
-# Allocation and bandwidth ceilings sized for the 128-client Pi gate. Tune
-# only from measured relay traffic; these remain independent of masterserver
-# admission limits.
+# Initial conservative limits for the shared 500 Mbps VPS link, pending mixed
+# relay/API measurements. Coturn uses bytes/second and treats input/output
+# separately. The 20 MB/s cap is 160 Mbps in each direction before overhead;
+# it leaves headroom for the API and other traffic. Allocation limits are not
+# a player-count promise. Tune only after measuring the actual workload.
 user-quota=4
 total-quota=128
 max-bps=2000000
-bps-capacity=64000000
+bps-capacity=20000000
 max-allocate-timeout=10
 
 # WebRTC needs UDP relay allocations but not RFC 6062 TCP relay endpoints.
@@ -36,6 +44,8 @@ no-tlsv1_1
 no-rfc5780
 no-multicast-peers
 no-cli
+no-dynamic-ip-list
+no-dynamic-realms
 check-origin-consistency
 
 # Prevent authenticated TURN clients from reaching addresses that are private

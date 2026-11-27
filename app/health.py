@@ -16,7 +16,14 @@ from .hub import Hub
 from .metrics import Metrics
 
 
-def readiness_reasons(hub: Hub, config: Config, metrics: Metrics, trust=None, node_mesh=None) -> list[str]:
+def relay_startup_remaining(federation=None) -> int:
+    """Expose the local issuer's monotonic fencing wait without changing liveness."""
+    if federation is None or not federation.enabled or federation.authority is None:
+        return 0
+    return federation.authority.startup_remaining_seconds
+
+
+def readiness_reasons(hub: Hub, config: Config, metrics: Metrics, trust=None, node_mesh=None, federation=None) -> list[str]:
     reasons: list[str] = []
     if hub.session_count() >= config.max_concurrency:
         reasons.append("session-capacity")
@@ -36,21 +43,31 @@ def readiness_reasons(hub: Hub, config: Config, metrics: Metrics, trust=None, no
         and metrics.gauge_value("node_mesh_clock_skew_seconds") > config.node_mesh_max_clock_skew_seconds
     ):
         reasons.append("node-clock-skew")
+    if relay_startup_remaining(federation):
+        reasons.append("relay-authority-startup-quarantine")
+    if federation is not None and federation.enabled:
+        if not federation.clock_stable:
+            reasons.append("state-relay-clock-unstable")
+        if federation.authority is not None and not federation.authority.clock_stable:
+            reasons.append("relay-authority-clock-unstable")
     return reasons
 
 
 def _turn_configured(config: Config) -> bool:
-    if config.turn_disabled:
+    from .turn import effective_turn_provider
+    provider = effective_turn_provider(config)
+    if provider == "direct":
         return False
+    if provider == "cloudflare":
+        return bool(config.cloudflare_turn_key_id and config.cloudflare_turn_api_token)
     return bool(
-        (config.cloudflare_turn_key_id and config.cloudflare_turn_api_token)
-        or config.turn_shared_secret
+        config.turn_shared_secret
         or config.turn_shared_secrets_json.strip() not in {"", "[]"}
         or config.turn_servers_json.strip() not in {"", "[]"}
     )
 
 
-def create_health_router(hub: Hub, config: Config, metrics: Metrics, trust=None, node_mesh=None) -> APIRouter:
+def create_health_router(hub: Hub, config: Config, metrics: Metrics, trust=None, node_mesh=None, federation=None) -> APIRouter:
     router = APIRouter()
 
     @router.get("/healthz")
@@ -59,8 +76,13 @@ def create_health_router(hub: Hub, config: Config, metrics: Metrics, trust=None,
 
     @router.get("/readyz")
     async def readyz():
-        if readiness_reasons(hub, config, metrics, trust, node_mesh):
-            return Response(status_code=503)
+        reasons = readiness_reasons(hub, config, metrics, trust, node_mesh, federation)
+        if reasons:
+            headers = {"X-Particle-Readiness-Reasons": ",".join(reasons)}
+            remaining = relay_startup_remaining(federation)
+            if remaining:
+                headers["Retry-After"] = str(remaining)
+            return Response(status_code=503, headers=headers)
         return Response(status_code=204)
 
     return router

@@ -13,13 +13,13 @@ import json
 import time
 
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from .config import Config
 from .canonical import canonical_json_bytes
 from .hub import Hub
-from .health import readiness_reasons
+from .health import readiness_reasons, relay_startup_remaining
 from .metrics import Metrics
 from .node_mesh import NodeMesh
 from .protocol import PROTOCOL_VERSIONS, ProtocolError, make_error, validate_v2_message
@@ -44,7 +44,9 @@ class AdmissionLimiter:
         self._per_client_refill = per_client_refill
         self._global_bucket = TokenBucket(global_burst, global_refill)
 
-    def allow(self, client_key: str) -> bool:
+    def allow(self, client_key: str, *, cost: int = 1) -> bool:
+        if type(cost) is not int or not 1 <= cost <= 100_000:
+            raise ValueError("Admission cost must be a positive bounded message count")
         now = time.monotonic()
         existing = self._buckets.pop(client_key, None)
         bucket = existing[0] if existing is not None else TokenBucket(
@@ -53,9 +55,19 @@ class AdmissionLimiter:
         self._buckets[client_key] = (bucket, now)
         while len(self._buckets) > 4096:
             self._buckets.pop(next(iter(self._buckets)))
-        if not bucket.try_consume():
+        if not bucket.try_consume(cost):
             return False
-        return self._global_bucket.try_consume()
+        return self._global_bucket.try_consume(cost)
+
+
+def create_turn_limiter(config: Config) -> AdmissionLimiter:
+    """The per-address and process-wide TURN budget; /v2/turn and /v3/turn share one."""
+    return AdmissionLimiter(
+        per_client_burst=config.turn_rate_burst,
+        per_client_refill=config.turn_rate_per_second,
+        global_burst=config.turn_global_burst,
+        global_refill=config.turn_global_per_second,
+    )
 
 
 def create_v2_router(
@@ -65,6 +77,8 @@ def create_v2_router(
     metrics: Metrics,
     node_mesh: NodeMesh,
     turn_issuer: TurnCredentialIssuer | None = None,
+    turn_limiter: AdmissionLimiter | None = None,
+    federation=None,
 ) -> APIRouter:
     router = APIRouter()
     admission_limiter = AdmissionLimiter(
@@ -74,12 +88,7 @@ def create_v2_router(
         global_refill=config.admission_global_per_second,
     )
     admission_crypto_slots = asyncio.Semaphore(max(1, config.admission_crypto_concurrency))
-    turn_limiter = AdmissionLimiter(
-        per_client_burst=config.turn_rate_burst,
-        per_client_refill=config.turn_rate_per_second,
-        global_burst=config.turn_global_burst,
-        global_refill=config.turn_global_per_second,
-    )
+    turn_limiter = turn_limiter or create_turn_limiter(config)
     signal_global_limiter = TokenBucket(
         config.signal_global_burst, config.signal_global_per_second,
     )
@@ -88,13 +97,14 @@ def create_v2_router(
     @router.get("/status")
     async def status():
         protocols = trust.manifest()["payload"]["protocols"]
-        reasons = readiness_reasons(hub, config, metrics, trust, node_mesh)
+        reasons = readiness_reasons(hub, config, metrics, trust, node_mesh, federation)
         return {
             "service": "particle-masterserver",
             "version": 2,
             "nodeId": config.node_id,
             "ready": not reasons,
             "readinessReasons": reasons,
+            "relayStartupRemainingSeconds": relay_startup_remaining(federation),
             "protocols": protocols,
             "v3Advertised": config.advertise_v3,
             "turnMode": "direct" if config.turn_disabled else "relay",
@@ -103,7 +113,7 @@ def create_v2_router(
 
     @router.get("/v2/manifest")
     async def manifest():
-        return trust.manifest()
+        return JSONResponse(trust.manifest())
 
     @router.post("/v2/admission")
     async def admission(request: Request):
@@ -191,7 +201,8 @@ def create_v2_router(
             return Response(status_code=403)
         metrics.gauge("active_sessions", hub.session_count())
         metrics.gauge("active_routes", len(hub.routes))
-        return PlainTextResponse(metrics.render_prometheus(), media_type="text/plain; version=0.0.4")
+        return PlainTextResponse(metrics.render_prometheus(**trust.signature_cache_metrics()),
+                                 media_type="text/plain; version=0.0.4")
 
     @router.websocket("/v2/ws")
     async def v2_websocket(websocket: WebSocket):
@@ -508,19 +519,21 @@ async def _v2_error(websocket: WebSocket, code: str, message: str, in_reply_to: 
         pass
 
 
-async def _bounded_json_request(request: Request, maximum: int) -> dict:
+async def _bounded_json_request(request: Request, maximum: int, *, return_raw: bool = False,
+                                max_depth: int = 16, max_nodes: int = 512):
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > maximum:
             raise HTTPException(status_code=413, detail="request body too large")
         body.extend(chunk)
     try:
-        value = loads_strict(bytes(body), max_bytes=maximum, max_depth=16, max_nodes=512, max_string_bytes=maximum)
+        value = loads_strict(bytes(body), max_bytes=maximum, max_depth=max_depth,
+                             max_nodes=max_nodes, max_string_bytes=maximum)
     except StrictJsonError as exc:
         raise HTTPException(status_code=400, detail="invalid JSON") from exc
     if not isinstance(value, dict):
         raise HTTPException(status_code=400, detail="JSON body must be an object")
-    return value
+    return (value, bytes(body)) if return_raw else value
 
 
 def _is_hex_bytes(value, length: int) -> bool:

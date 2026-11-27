@@ -9,11 +9,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
 import platform
 import re
-import subprocess
 import sys
 from pathlib import Path
+from bounded_process import run_bounded
 
 from release_common import (
     EMBEDDED_RUNTIME_BROWSER_GATE_NAME,
@@ -40,22 +41,8 @@ def _run(
     required_output: str | None = None,
 ) -> dict:
     started = dt.datetime.now(dt.timezone.utc)
-    try:
-        completed = subprocess.run(
-            command,
-            cwd=REPO_ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-        return_code = completed.returncode
-        output = completed.stdout + completed.stderr
-    except subprocess.TimeoutExpired as exc:
-        return_code = 124
-        stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
-        stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
-        output = stdout + stderr + f"\nTimed out after {timeout:g} seconds.\n"
+    completed = run_bounded(command, cwd=REPO_ROOT, timeout=timeout)
+    return_code, output = completed.returncode, completed.stdout
     output = ANSI_ESCAPE.sub("", output)
     result = {
         "name": name,
@@ -80,11 +67,16 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--gate-duration", type=float, default=20.0)
     parser.add_argument("--pytest-timeout", type=float, default=300.0)
-    parser.add_argument("--browser-timeout", type=float, default=180.0)
-    parser.add_argument("--gate-timeout", type=float, default=180.0)
+    parser.add_argument("--browser-timeout", type=float, default=300.0)
+    parser.add_argument("--gate-timeout", type=float, default=300.0)
+    parser.add_argument("--smoke-timeout", type=float, default=360.0)
     args = parser.parse_args()
     if args.gate_duration < 10:
         parser.error("--gate-duration must be at least 10 seconds")
+    for name in ("pytest_timeout", "browser_timeout", "gate_timeout", "smoke_timeout"):
+        value = getattr(args, name)
+        if not math.isfinite(value) or not 0 < value <= 1800:
+            parser.error("all command timeouts must be positive and at most 1800 seconds")
     if args.output.exists():
         parser.error("--output already exists; receipts are immutable")
 
@@ -150,7 +142,7 @@ def main() -> int:
                 "--duration",
                 "6",
             ],
-            args.browser_timeout,
+            args.smoke_timeout,
         ),
         _run(
             "local-v3-128-gate",

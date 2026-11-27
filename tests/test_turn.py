@@ -3,7 +3,9 @@
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
 import asyncio
+import http.client
 import json
+from pathlib import Path
 import ssl
 import threading
 import time
@@ -85,6 +87,121 @@ def _response(*, status=201, body=None, content_type="application/json"):
         content_type=content_type,
         body=_cloudflare_body() if body is None else body,
     )
+
+
+def test_cloudflare_accepts_documented_udp443_without_accepting_arbitrary_urls():
+    urls = [
+        "turn:turn.cloudflare.com:3478?transport=udp",
+        "turn:turn.cloudflare.com:443?transport=udp",
+        "turns:turn.cloudflare.com:443?transport=tcp",
+    ]
+    parsed = _parse_cloudflare_response(_response(body=_cloudflare_body(turn_urls=urls)), expires_at=1000)
+    assert parsed["iceServers"][0]["urls"] == urls
+    with pytest.raises(TurnUnavailableError):
+        _parse_cloudflare_response(_response(body=_cloudflare_body(turn_urls=urls + ["turn:attacker.example:443?transport=udp"])), expires_at=1000)
+
+
+@pytest.mark.parametrize("change", ["valid", "http-403", "unknown-stun-host", "unknown-stun-port", "stun-in-auth", "no-udp", "no-tls"])
+def test_managed_turn_current_provider_response_in_master_and_preflight(change, monkeypatch, capsys):
+    document = json.loads(_cloudflare_body())
+    stun, relay = document["iceServers"]
+    stun["urls"][1] = "stun:stun.cloudflare.com:443"
+    relay["urls"][1] = "turn:turn.cloudflare.com:443?transport=udp"
+    if change == "unknown-stun-host":
+        stun["urls"][1] = "stun:other.example:443"
+    elif change == "unknown-stun-port":
+        stun["urls"][1] = "stun:stun.cloudflare.com:444"
+    elif change == "stun-in-auth":
+        relay["urls"].append(stun["urls"][1])
+    elif change == "no-udp":
+        relay["urls"].remove("turn:turn.cloudflare.com:3478?transport=udp")
+    elif change == "no-tls":
+        relay["urls"].remove("turns:turn.cloudflare.com:443?transport=tcp")
+
+    response = _response(status=403 if change == "http-403" else 201, body=json.dumps(document).encode())
+    requests = []
+
+    def generate(self, **kwargs):
+        requests.append(kwargs)
+        return response
+
+    monkeypatch.setattr(CloudflareTurnHttpTransport, "generate", generate)
+    path = Path(__file__).resolve().parents[1] / "deployment/realm-network-v3/scripts/preflight.sh"
+    script = path.read_text(encoding="utf-8")
+    start = script.index("try:\n    response = CloudflareTurnHttpTransport().generate(")
+    end = script.index('\nPY\n', start)
+    check = compile("\n" * script.count("\n", 0, start) + script[start:end], str(path), "exec")
+    preflight = {
+        "CloudflareTurnHttpTransport": CloudflareTurnHttpTransport, "_parse_cloudflare_response": _parse_cloudflare_response,
+        "TurnUnavailableError": TurnUnavailableError, "time": time,
+        "key_id": KEY_ID, "token": API_TOKEN, "ttl": 600, "timeout": 5,
+    }
+    if change == "valid":
+        result = _parse_cloudflare_response(response, expires_at=1000)
+        assert result["iceServers"] == [relay]
+        exec(check, preflight)
+    else:
+        with pytest.raises(TurnUnavailableError):
+            _parse_cloudflare_response(response, expires_at=1000)
+        message = "HTTP 403" if change == "http-403" else "validation failed"
+        with pytest.raises(SystemExit, match=message):
+            exec(check, preflight)
+    assert requests == [dict(key_id=KEY_ID, api_token=API_TOKEN, ttl_seconds=600, timeout_seconds=5)]
+    stdout, stderr = capsys.readouterr()
+    assert API_TOKEN not in stdout + stderr and relay["credential"] not in stdout + stderr
+
+
+@pytest.mark.parametrize("provider", ["coturn", "direct"])
+def test_explicit_provider_does_not_call_unused_cloudflare(provider):
+    config = _cloudflare_config(
+        turn_provider=provider,
+        turn_urls_json='["turn:owned.example:3478?transport=udp","turns:owned.example:443?transport=tcp"]',
+        turn_shared_secret="owned-test-secret-with-enough-entropy",
+    )
+    transport = StubTransport(error=AssertionError("unused provider was contacted"))
+
+    async def scenario():
+        issuer = TurnCredentialIssuer(config, transport)
+        try:
+            return await issuer.issue(PUBLIC_KEY_1, now=1000)
+        finally:
+            await issuer.close()
+
+    credentials = asyncio.run(scenario())
+    assert transport.calls == []
+    assert turn_module.effective_turn_provider(config) == provider
+    if provider == "coturn":
+        assert credentials["iceServers"][0]["urls"][0].startswith("turn:owned.example:")
+        assert credentials["expiresAt"] == 1600
+    else:
+        assert credentials["relayAvailable"] is False
+
+
+def test_explicit_coturn_does_not_fall_back_to_static_ice_when_secret_expires(monkeypatch):
+    monkeypatch.setattr(turn_module.time, "time", lambda: 50)
+    config = Config(
+        turn_provider="coturn", turn_urls_json='["turn:owned.example:3478"]',
+        turn_shared_secrets_json=json.dumps([{"id": "old", "secret": "expired-secret-material-at-least-32-bytes", "activatesAt": 0, "expiresAt": 100}]),
+        turn_servers_json='[{"urls":"turn:static.example:3478","username":"u","credential":"c"}]',
+    )
+    with pytest.raises(TurnUnavailableError):
+        asyncio.run(TurnCredentialIssuer(config).issue(PUBLIC_KEY_1, now=1000))
+
+
+@pytest.mark.parametrize("secret", ["short", "replace-with-the-coturn-static-auth-secret", "unsafe secret material with spaces!"])
+def test_explicit_coturn_rejects_unsafe_secret_at_startup(secret):
+    with pytest.raises(ValueError):
+        TurnCredentialIssuer(Config(turn_provider="coturn", turn_urls_json='["turn:owned.example:3478"]', turn_shared_secret=secret))
+
+
+def test_rotating_credentials_never_outlive_their_server_secret(monkeypatch):
+    monkeypatch.setattr(turn_module.time, "time", lambda: 50)
+    config = Config(turn_provider="coturn", turn_urls_json='["turn:owned.example:3478"]', turn_shared_secrets_json=json.dumps([
+        {"id": "new", "secret": "a-secure-generated-secret-32-bytes-minimum", "activatesAt": 10, "expiresAt": 100},
+    ]))
+    result = asyncio.run(TurnCredentialIssuer(config).issue(PUBLIC_KEY_1, now=50))
+    assert result["expiresAt"] == 100
+    assert result["iceServers"][0]["username"].startswith("100:")
 
 
 class StubTransport:
@@ -183,6 +300,9 @@ def test_http_transport_uses_only_the_fixed_official_request_contract():
             captured["host"] = host
             captured["connection"] = kwargs
 
+        def connect(self):
+            pass
+
         def request(self, method, path, *, body, headers):
             captured["request"] = (method, path, body, headers)
 
@@ -223,6 +343,9 @@ def test_http_transport_fails_closed_on_network_errors_without_exposing_token():
         def __init__(self, *args, **kwargs):
             pass
 
+        def connect(self):
+            pass
+
         def request(self, *args, **kwargs):
             raise TimeoutError(f"upstream rejected {API_TOKEN}")
 
@@ -242,19 +365,25 @@ def test_http_transport_fails_closed_on_network_errors_without_exposing_token():
     assert API_TOKEN not in formatted
 
 
-@pytest.mark.parametrize("content_length", ["many", "-1", str(CLOUDFLARE_TURN_RESPONSE_BYTES + 1)])
-def test_http_transport_rejects_invalid_or_oversized_declared_bodies(content_length):
+@pytest.mark.parametrize("headers", [
+    {"Content-Length": "many"}, {"Content-Length": "-1"},
+    {"Content-Length": str(CLOUDFLARE_TURN_RESPONSE_BYTES + 1)}, {"Content-Encoding": "gzip"},
+])
+def test_http_transport_rejects_unsafe_response_headers(headers):
     class FakeResponse:
         status = 201
 
         def getheader(self, name, default=None):
-            return content_length if name == "Content-Length" else "application/json"
+            return headers.get(name, default)
 
         def read(self, amount):
             return b"{}"
 
     class FakeConnection:
         def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
             pass
 
         def request(self, *args, **kwargs):
@@ -297,6 +426,9 @@ def test_http_transport_caps_an_undeclared_streaming_body():
         def __init__(self, *args, **kwargs):
             pass
 
+        def connect(self):
+            pass
+
         def request(self, *args, **kwargs):
             pass
 
@@ -332,6 +464,9 @@ def test_http_transport_does_not_follow_or_read_redirect_bodies():
         sock = None
 
         def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
             pass
 
         def request(self, *args, **kwargs):
@@ -378,6 +513,9 @@ def test_http_transport_deadline_aborts_a_drip_response():
         def __init__(self, *args, **kwargs):
             self.sock = FakeSocket()
 
+        def connect(self):
+            pass
+
         def request(self, *args, **kwargs):
             pass
 
@@ -396,6 +534,24 @@ def test_http_transport_deadline_aborts_a_drip_response():
             timeout_seconds=0.1,
         )
     assert time.monotonic() - started < 0.5
+
+
+def test_http_transport_abort_before_send_never_reopens_connection():
+    class Connection(http.client.HTTPConnection):
+        connects = 0
+
+        def connect(self):
+            self.connects += 1
+
+        def request(self, *args, **kwargs):
+            self.sock = None  # Timer closes the socket immediately before send.
+            return super().request(*args, **kwargs)
+
+    connection = Connection("127.0.0.1")
+    transport = CloudflareTurnHttpTransport(connection_factory=lambda *_args, **_kwargs: connection)
+    with pytest.raises(TurnUnavailableError):
+        transport.generate(key_id=KEY_ID, api_token=API_TOKEN, ttl_seconds=600, timeout_seconds=1)
+    assert connection.connects == 1
 
 
 def test_cloudflare_response_filters_stun_and_port_53_and_preserves_expiry():
@@ -818,3 +974,140 @@ def test_readiness_requirement_does_not_mistake_direct_mode_for_turn():
     ))) as client:
         assert client.get("/readyz").status_code == 503
         assert "turn-unavailable" in client.get("/status").json()["readinessReasons"]
+
+
+def _admit_v3(client, app, public_raw):
+    manifest = client.get("/v3/manifest")
+    assert manifest.status_code == 200
+    response = client.post("/v3/admission", json={
+        "publicKeyHex": public_raw.hex(),
+        "nonce": "0123456789abcdef",
+        "protocol": PROTOCOL_VERSIONS["SESSION_V3"],
+        "capabilities": ["opaque-rendezvous"],
+        "manifestHash": app.state.trust.manifest_hash(manifest.json()),
+    })
+    assert response.status_code == 200, response.text
+    return response.json()["grant"]
+
+
+def test_v3_manifest_advertises_turn_on_its_own_origin():
+    app = create_app(Config(public_base_url="https://discovery.example/"))
+    with TestClient(app) as client:
+        endpoints = client.get("/v3/manifest").json()["payload"]["endpoints"]
+    assert endpoints["turnV3"] == "https://discovery.example/v3/turn"
+
+
+def test_v3_turn_route_awaits_managed_provider_and_returns_filtered_credentials(monkeypatch):
+    monkeypatch.setattr(
+        CloudflareTurnHttpTransport,
+        "generate",
+        lambda self, **kwargs: _response(),
+    )
+    app = create_app(_cloudflare_config())
+    with TestClient(app) as client:
+        public_raw = _identity()
+        grant = _admit_v3(client, app, public_raw)
+        response = client.post("/v3/turn", json={
+            "grant": grant,
+            "publicKeyHex": public_raw.hex(),
+        })
+    assert response.status_code == 200
+    assert response.json()["iceServers"][0]["urls"] == [
+        "turn:turn.cloudflare.com:3478?transport=udp",
+        "turn:turn.cloudflare.com:3478?transport=tcp",
+        "turn:turn.cloudflare.com:80?transport=tcp",
+        "turns:turn.cloudflare.com:5349?transport=tcp",
+        "turns:turn.cloudflare.com:443?transport=tcp",
+    ]
+    counters = app.state.metrics.snapshot()["counters"]
+    assert counters["v3_turn_credentials_issued"] == 1
+    assert counters.get("turn_credentials_issued", 0) == 0
+
+
+def test_v3_turn_route_takes_only_a_v3_grant_for_the_same_key():
+    servers = [{"urls": "turns:turn.example:5349", "username": "u", "credential": "c"}]
+    app = create_app(Config(turn_servers_json=json.dumps(servers)))
+    with TestClient(app) as client:
+        public_raw = _identity()
+        other_raw = _identity()
+        v2_grant = _admit(client, public_raw)
+        v3_grant = _admit_v3(client, app, public_raw)
+        assert client.post("/v3/turn", json={"grant": v2_grant, "publicKeyHex": public_raw.hex()}).status_code == 401
+        assert client.post("/v2/turn", json={"grant": v3_grant, "publicKeyHex": public_raw.hex()}).status_code == 401
+        assert client.post("/v3/turn", json={"grant": v3_grant, "publicKeyHex": other_raw.hex()}).status_code == 401
+        assert client.post("/v3/turn", json={"grant": [], "publicKeyHex": public_raw.hex()}).status_code == 401
+        assert client.post("/v3/turn", json={
+            "grant": v3_grant, "publicKeyHex": public_raw.hex(), "extra": True,
+        }).status_code == 400
+        response = client.post("/v3/turn", json={"grant": v3_grant, "publicKeyHex": public_raw.hex()})
+    assert response.status_code == 200
+    assert response.json()["iceServers"] == servers
+
+
+def test_v3_turn_route_maps_all_upstream_failures_to_generic_retryable_503(monkeypatch):
+    def fail(self, **kwargs):
+        raise OSError(f"provider leaked {API_TOKEN}")
+
+    monkeypatch.setattr(CloudflareTurnHttpTransport, "generate", fail)
+    app = create_app(_cloudflare_config())
+    with TestClient(app) as client:
+        public_raw = _identity()
+        grant = _admit_v3(client, app, public_raw)
+        response = client.post("/v3/turn", json={
+            "grant": grant,
+            "publicKeyHex": public_raw.hex(),
+        })
+    assert response.status_code == 503
+    assert response.json() == {"detail": "TURN is unavailable"}
+    assert response.headers["retry-after"] == "1"
+    assert API_TOKEN not in response.text
+
+
+def test_v3_explicit_direct_mode_is_authenticated_stun_only(monkeypatch):
+    def fail(self, **kwargs):
+        raise AssertionError("disabled TURN contacted its configured provider")
+
+    monkeypatch.setattr(CloudflareTurnHttpTransport, "generate", fail)
+    app = create_app(_cloudflare_config(turn_disabled=True))
+    with TestClient(app) as client:
+        public_raw = _identity()
+        assert client.post("/v3/turn", json={"grant": {}, "publicKeyHex": public_raw.hex()}).status_code == 401
+        grant = _admit_v3(client, app, public_raw)
+        response = client.post("/v3/turn", json={
+            "grant": grant,
+            "publicKeyHex": public_raw.hex(),
+        })
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["mode"] == "direct"
+    assert payload["relayAvailable"] is False
+    assert payload["iceServers"] == [{"urls": [
+        "stun:stun.cloudflare.com:3478",
+        "stun:stun.l.google.com:19302",
+    ]}]
+    counters = app.state.metrics.snapshot()["counters"]
+    assert counters["v3_direct_ice_configurations_issued"] == 1
+    assert counters.get("v3_turn_credentials_issued", 0) == 0
+
+
+def test_v2_and_v3_turn_share_one_per_address_budget():
+    app = create_app(Config(turn_disabled=True, turn_rate_burst=2, turn_rate_per_second=0.001))
+    with TestClient(app) as client:
+        public_raw = _identity()
+        v2_grant = _admit(client, public_raw)
+        v3_grant = _admit_v3(client, app, public_raw)
+        assert client.post("/v2/turn", json={"grant": v2_grant, "publicKeyHex": public_raw.hex()}).status_code == 200
+        assert client.post("/v3/turn", json={"grant": v3_grant, "publicKeyHex": public_raw.hex()}).status_code == 200
+        limited = client.post("/v3/turn", json={"grant": v3_grant, "publicKeyHex": public_raw.hex()})
+        assert limited.status_code == 429
+        assert limited.headers["retry-after"] == "1"
+        assert client.post("/v2/turn", json={"grant": v2_grant, "publicKeyHex": public_raw.hex()}).status_code == 429
+    assert app.state.metrics.snapshot()["counters"]["v3_turn_rate_rejections"] == 1
+
+
+def test_v3_turn_is_dark_while_v3_is_not_advertised():
+    with TestClient(create_app(Config(advertise_v3=False, turn_disabled=True))) as client:
+        public_raw = _identity()
+        assert client.post("/v3/turn", json={"grant": {}, "publicKeyHex": public_raw.hex()}).status_code == 404
+        grant = _admit(client, public_raw)
+        assert client.post("/v2/turn", json={"grant": grant, "publicKeyHex": public_raw.hex()}).status_code == 200

@@ -24,9 +24,12 @@ ingress:
   # general hostname rule so a forged proxy-verification header cannot reach
   # Uvicorn. Trusted nodes use the separate nginx mTLS hostname instead.
   - hostname: discovery.<your-domain>
-    path: ^/v2/node$
+    path: ^/v2/node(/.*)?$
     service: http_status:404
   - hostname: discovery.<your-domain>
-    service: http://127.0.0.1:8080
+    path: ^/metrics$
+    service: http_status:404
+  - hostname: discovery.<your-domain>
+    service: http://127.0.0.1:8081
   # Catch-all (required — cloudflared refuses to start without one).
   - service: http_status:404

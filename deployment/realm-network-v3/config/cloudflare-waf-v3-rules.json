@@ -21,6 +21,12 @@
       "requestsPerMinutePerIp": 120
     },
     {
+      "name": "particle-v3-turn",
+      "expression": "http.request.uri.path eq \"/v3/turn\" and http.request.method eq \"POST\"",
+      "action": "rate_limit",
+      "requestsPerMinutePerIp": 60
+    },
+    {
       "name": "particle-v3-state-channel-lease",
       "expression": "http.request.uri.path eq \"/v3/state-channels/lease\" and http.request.method eq \"POST\"",
       "action": "rate_limit",
@@ -35,6 +41,17 @@
     {
       "name": "particle-state-channel-method-boundary",
       "expression": "starts_with(http.request.uri.path, \"/_api/state-channels/v1/\") and not (http.request.method in {\"GET\" \"POST\" \"OPTIONS\"})",
+      "action": "block"
+    },
+    {
+      "name": "particle-settlement-api",
+      "expression": "starts_with(http.request.uri.path, \"/api/currency/v1/\") and http.request.method in {\"GET\" \"POST\"}",
+      "action": "rate_limit",
+      "requestsPerMinutePerIp": 600
+    },
+    {
+      "name": "particle-settlement-method-boundary",
+      "expression": "starts_with(http.request.uri.path, \"/api/currency/v1/\") and not (http.request.method in {\"GET\" \"POST\" \"OPTIONS\"})",
       "action": "block"
     },
     {

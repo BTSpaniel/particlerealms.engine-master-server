@@ -17,8 +17,13 @@ are frozen.
 - V3 is additive and advertised only by a signed manifest.
 - A client may use V2 when V3 is not advertised. A bad V3 signature, trust
   root, version, or pin is an integrity failure and must not downgrade.
-- The service stays stateless and bounded: no Realm identity authority,
-  Chronicle, Capsule, branch, organization, durable Atlas, or database.
+- The relay stays stateless and bounded: no Realm identity authority,
+  Chronicle, Capsule, branch, organization, or durable Atlas. Its rendezvous,
+  State Channel, Atlas, and TURN surfaces keep nothing on disk.
+- The settlement ledger (`Masterserver/settlement`, r9) is the one durable
+  component. It is off unless its configuration is named, and its SQLite
+  database lives only in the service's state directory
+  (`/var/lib/particle-masterserver`), never in an archive.
 - Signing keys remain external under `/etc/particle-masterserver/` and never
   enter a deployment archive.
 - No intermediate deployment occurs. All rows below ship in one maintenance
@@ -37,13 +42,19 @@ are frozen.
 | Health | Expose V3 readiness reasons without leaking secrets | Implemented |
 | Metrics | Add V3 admission, advertisement, rejection, queue, and latency metrics | Implemented; exercised by local gate |
 | Abuse limits | Add finite global/per-principal V3 rate, size, queue, and TTL limits | Implemented; focused and full suites pass |
-| Connectivity | Add managed TURN plus preserved fail-closed legacy and direct/STUN-only rollback modes | r7 deployment selects Cloudflare TURN when the owner supplies the backend credentials |
+| Connectivity | Add managed TURN plus preserved fail-closed legacy and direct/STUN-only rollback modes | r7 deployment selects Cloudflare TURN when the owner supplies the backend credentials; r8 gives V3 grants the same ICE configuration at `POST /v3/turn` |
 | Deployment | Update env example, systemd/Cloudflare guidance, locks only if required | Implemented under `deployment/realm-network-v3`; final archive pending |
 | Rollback | Restore the backed-up provider/readiness environment byte-faithfully and darken only V3 exposure | Implemented and covered by provider-fidelity and dark-by-default tests |
+| Settlement | Run the Particle settlement ledger in the Masterserver process: opt-in config and service key, SQLite ledger in the state directory, its own rate budgets and edge rules | r9; the ledger suite moved with it and passes in the Masterserver suite |
 
 ## Frozen Realm Network Alpha server contract
 
-Freeze identifier: `realm-network-r7-alpha-2026-08-02`.
+Freeze identifier: `realm-network-r9-alpha-2026-10-24`. It supersedes
+`realm-network-r8-alpha-2026-10-24` (never deployed) and
+`realm-network-r7-alpha-2026-08-02`. It differs from r7 in three ways: State
+Channel message version 2 (below), which the source tree has carried since
+2026-08-08 and current clients send; `POST /v3/turn`; and the opt-in
+settlement surface `/api/currency/v1`.
 
 Changes to the contract below require a new freeze identifier, complete local
 gates, source-bound test receipt, and rebuilt deployment archive. Deployment
@@ -51,11 +62,30 @@ scripts and documentation may change without altering this wire contract.
 
 - Discovery/status: `GET /status`, `GET /v3/status`, signed
   `GET /v2/manifest`, and signed `GET /v3/manifest`.
-- V3 HTTP: `POST /v3/admission`, optional `POST /v3/atlas`, optional
-  `POST /v3/atlas/query`, and `POST /v3/state-channels/lease`.
+- V3 HTTP: `POST /v3/admission`, `POST /v3/turn`, optional `POST /v3/atlas`,
+  optional `POST /v3/atlas/query`, and `POST /v3/state-channels/lease`.
+- V3 TURN: `POST /v3/turn` takes exactly `{grant, publicKeyHex}`, where the
+  grant is a valid V3 admission grant for that key (any capabilities), and
+  returns what `/v2/turn` returns for a V2 grant: the managed, legacy, or
+  direct ICE configuration. Each endpoint refuses the other version's grant.
+  The two share one per-address and process-wide TURN budget. The signed V3
+  manifest names the endpoint as `endpoints.turnV3`; a client asks nothing of
+  a server whose manifest does not.
 - State Channel HTTP/SSE: authenticated `GET` event and snapshot routes plus
   role-restricted `POST` intent/message routes under
   `/_api/state-channels/v1/{channelId}` using `particle-state-channel/1`.
+  Messages are version 1 or version 2 (`particle-state-channel-message/2`,
+  with bounded ids, client ids, revisions, epochs, and timestamps). Leases name
+  the accepted versions as `messageVersions`, event streams as
+  `X-Particle-State-Message-Versions`, and the V3 manifest as the capability
+  `stateChannelMessageVersions` (`[2, 1]`).
+- Settlement (optional): `GET /api/currency/v1/status` and
+  `GET /api/currency/v1/supply` (signed by the settlement service key), and the
+  ledger's Passport-signed `POST` actions under `/api/currency/v1/` (wallet,
+  transfers, compute jobs, hosting, resources, demand, and exchange). The routes
+  exist only while `PARTICLE_SETTLEMENT_CONFIG_FILE` names an enabled settlement
+  object; without it the public surface is exactly r8's. Every settlement
+  request passes a per-address and a process-wide budget of its own.
 - V3 WebSocket: `/v3/ws` using `particle-session/3` and
   `particle-rendezvous/3`.
 - Session state machine: `HELLO`, `CHALLENGE`, `PROVE`, `SESSION_READY`,
@@ -75,7 +105,12 @@ scripts and documentation may change without altering this wire contract.
 - State: the service remains non-durable for Realm data. The State Channel
   broker holds only bounded in-memory replay and the latest projection. It
   never persists identities, Chronicle, Capsules, branches, organizations,
-  Atlas records, or application authority state.
+  Atlas records, or application authority state. The settlement ledger, when
+  configured, persists only currency records (outputs, transactions, jobs,
+  leases, windows, and their checks) in its SQLite database, with append-only,
+  checksummed migrations. The signed manifests keep `stateless: true` and
+  `persistentRealmState: false`: deployed clients require both, and both
+  describe the relay surfaces above, which settlement does not change.
 - Rollback: `PARTICLE_ADVERTISE_V3=false` hides every V3 endpoint and marker
   while leaving V1/V2 operational.
 
@@ -103,13 +138,19 @@ Frozen V3-specific configuration keys:
 - `PARTICLE_STATE_SSE_CHANNEL_IDLE_SECONDS`
 - `PARTICLE_STATE_SSE_RATE_BURST`
 - `PARTICLE_STATE_SSE_RATE_PER_SECOND`
+- `PARTICLE_SETTLEMENT_CONFIG_FILE`
+- `PARTICLE_SETTLEMENT_KEY_FILE`
+- `PARTICLE_SETTLEMENT_RATE_BURST`
+- `PARTICLE_SETTLEMENT_RATE_PER_SECOND`
+- `PARTICLE_SETTLEMENT_GLOBAL_BURST`
+- `PARTICLE_SETTLEMENT_GLOBAL_PER_SECOND`
 
 The shared frame, JSON, admission, queue, readiness, signing, and node-mesh
 limits also apply. Configuration fails fast when Atlas mesh dependencies are
 incoherent or the advertised ciphertext maximum cannot fit its signed hex
 envelope inside the frame budget.
 
-The r7 production selection enables V3 and State Channel SSE by default and uses managed Cloudflare
+The r9 production selection, as r7's did, enables V3 and State Channel SSE by default and uses managed Cloudflare
 TURN when the owner supplies the backend-only key pair. Preflight remains
 fail-closed: a relay-required cutover cannot proceed with missing, partial, or
 unhealthy provider credentials. Direct/STUN-only mode remains an explicit
@@ -134,10 +175,13 @@ frame/JSON rejection, independent admission/Atlas rate limits, and readiness.
 ## Freeze gate before packaging
 
 - [x] All 18 public client contracts are version-frozen as V1.
-- [x] Existing Masterserver tests remain green (233/233 locally).
+- [x] Existing Masterserver tests remain green (r7: 233/233 locally; r8, with
+  the `/v3/turn` and edge-rule tests: 248/248; r9, with the settlement ledger's
+  suite: 597/597).
 - [x] V1/V2 compatibility tests pass unchanged.
 - [x] V3 unit, integration, node-mesh, abuse, and rollback tests pass.
-- [x] The loopback V3 128-client load gate passes (2,432/2,432 relays in 20.063 seconds).
+- [x] The loopback V3 128-client load gate passes (r7: 2,432/2,432 relays in
+  20.063 seconds; r8 and r9: recorded in their source-bound test receipts).
 - [ ] The user-operated 128-client one-hour Pi gate passes after cutover.
 - [x] Environment and proxy deltas are complete and secret-free.
 - [x] Preflight, staged install, smoke, and rollback scripts pass locally.

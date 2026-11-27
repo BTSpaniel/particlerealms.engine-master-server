@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import secrets
 import subprocess
 import sys
@@ -18,6 +19,9 @@ import urllib.error
 import urllib.request
 from urllib.parse import parse_qs, urlsplit
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from bounded_process import run_bounded
 
 
 MAX_RESPONSE_BYTES = 65_536
@@ -200,18 +204,44 @@ def _cloudflare_turn_url(value: str) -> tuple[str, str, int, str]:
 
 
 def _turn_smoke(base_url: str) -> str:
-    from Masterserver.app.turn import valid_ice_servers
-
     _, public_raw = _new_identity()
     admission = _json(base_url + "/v2/admission", body={
         "publicKeyHex": public_raw.hex(),
         "nonce": secrets.token_hex(16),
         "protocol": "particle-session/2",
     })
-    credentials = _json(base_url + "/v2/turn", body={
+    return _turn_mode(_json(base_url + "/v2/turn", body={
         "grant": admission.get("grant"),
         "publicKeyHex": public_raw.hex(),
+    }))
+
+
+def _v3_turn_smoke(base_url: str, manifest_v3: dict) -> str:
+    """The connectivity mode /v3/turn gives a fresh V3 grant; it must name the same mode as /v2/turn."""
+    from Masterserver.app.canonical import canonical_json_bytes
+
+    payload = manifest_v3.get("payload")
+    endpoints = payload.get("endpoints") if isinstance(payload, dict) else None
+    advertised = endpoints.get("turnV3") if isinstance(endpoints, dict) else None
+    if not isinstance(advertised, str) or not urlsplit(advertised).path.endswith("/v3/turn"):
+        raise RuntimeError("signed V3 manifest does not advertise /v3/turn")
+    _, public_raw = _new_identity()
+    admission = _json(base_url + "/v3/admission", body={
+        "publicKeyHex": public_raw.hex(),
+        "nonce": secrets.token_hex(16),
+        "protocol": "particle-session/3",
+        "capabilities": ["opaque-rendezvous"],
+        "manifestHash": hashlib.sha256(canonical_json_bytes(manifest_v3)).hexdigest(),
     })
+    return _turn_mode(_json(base_url + "/v3/turn", body={
+        "grant": admission.get("grant"),
+        "publicKeyHex": public_raw.hex(),
+    }))
+
+
+def _turn_mode(credentials: dict) -> str:
+    from Masterserver.app.turn import valid_ice_servers
+
     if credentials.get("mode") == "direct":
         servers = credentials.get("iceServers")
         if (
@@ -249,6 +279,7 @@ def _turn_smoke(base_url: str) -> str:
         raise RuntimeError("Cloudflare TURN issuance mixed managed and legacy provider URLs")
     allowed = {
         ("turn", "turn.cloudflare.com", 3478, "udp"),
+        ("turn", "turn.cloudflare.com", 443, "udp"),
         ("turn", "turn.cloudflare.com", 3478, "tcp"),
         ("turn", "turn.cloudflare.com", 80, "tcp"),
         ("turns", "turn.cloudflare.com", 5349, "tcp"),
@@ -337,11 +368,15 @@ def _mesh_smoke(
         ]
         if protocol in {"v2", "v3"}:
             command.extend(("--server-key-pin", pin))
-        completed = subprocess.run(command, check=False, capture_output=True, text=True, timeout=duration + 45, env=environment)
+        completed = run_bounded(command, cwd=mesh_test.parents[2], timeout=duration + 45, env=environment)
         if completed.returncode != 0 or not evidence.is_file():
             output = (completed.stdout + completed.stderr)[-4096:]
             raise RuntimeError(f"{protocol} two-client smoke failed: {output}")
-        value = json.loads(evidence.read_text(encoding="utf-8"))
+        with evidence.open("rb") as source:
+            raw = source.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise RuntimeError(f"{protocol} smoke evidence exceeded its 1 MiB bound")
+        value = json.loads(raw)
         reconnects = value.get("reconnects") if isinstance(value, dict) else None
         if (
             value.get("verdict", {}).get("pass") is not True
@@ -361,19 +396,17 @@ def _fail_closed_probe(
     ws_url: str,
     environment: dict[str, str],
 ) -> None:
-    completed = subprocess.run(
+    completed = run_bounded(
         [
             str(python), str(mesh_test), "--protocol", "auto", "--url", ws_url,
             "--http-url", base_url, "--server-key-pin", "0" * 64,
             "--clients", "1", "--duration", "1", "--quiet",
         ],
-        check=False,
-        capture_output=True,
-        text=True,
+        cwd=mesh_test.parents[2],
         timeout=20,
         env=environment,
     )
-    if completed.returncode == 0 or "downgrade forbidden" not in (completed.stdout + completed.stderr):
+    if completed.returncode != 1 or "downgrade forbidden" not in (completed.stdout + completed.stderr):
         raise RuntimeError("invalid advertised V3/V2 trust pin did not fail closed")
 
 
@@ -384,13 +417,13 @@ def main() -> int:
     parser.add_argument("--signing-key-file", type=Path, default=Path("/etc/particle-masterserver/node-signing-key.pem"))
     parser.add_argument("--expect-v3", choices=("true", "false"), required=True)
     parser.add_argument("--expect-atlas", choices=("true", "false"), required=True)
-    parser.add_argument("--expect-turn-mode", choices=("disabled", "cloudflare", "legacy"), required=True)
+    parser.add_argument("--expect-turn-mode", choices=("disabled", "direct", "auto", "coturn", "cloudflare", "legacy"), required=True)
     parser.add_argument("--metrics-token", default="")
     parser.add_argument("--duration", type=float, default=8.0)
     parser.add_argument("--receipt", type=Path)
     args = parser.parse_args()
-    if args.duration < 6:
-        parser.error("--duration must be at least 6 seconds to exercise reconnect")
+    if not math.isfinite(args.duration) or not 6 <= args.duration <= 120:
+        parser.error("--duration must be 6..120 seconds to exercise bounded reconnects")
     bundle_root = args.bundle_root.resolve(strict=True)
     if str(bundle_root) not in sys.path:
         sys.path.insert(0, str(bundle_root))
@@ -411,8 +444,8 @@ def main() -> int:
         status = _json(base_url + "/status")
         if status.get("ready") is not True or status.get("v3Advertised") is not expect_v3:
             raise RuntimeError("status readiness or V3 advertisement does not match the cutover")
-        expected_status_turn_mode = "direct" if args.expect_turn_mode == "disabled" else "relay"
-        if status.get("turnMode") != expected_status_turn_mode:
+        expected_status_turn_mode = "direct" if args.expect_turn_mode in {"disabled", "direct"} else "relay"
+        if args.expect_turn_mode != "auto" and status.get("turnMode") != expected_status_turn_mode:
             raise RuntimeError("status connectivity mode does not match the cutover")
         manifest_v2, manifest_v3 = _verify_manifests(base_url, pin, expect_v3)
         endpoints = _advertised_endpoints(manifest_v2, expect_v3)
@@ -422,11 +455,16 @@ def main() -> int:
         if metrics_status != 200 or b"particle_" not in metrics:
             raise RuntimeError("protected/loopback Prometheus metrics smoke failed")
         observed_turn_mode = _turn_smoke(base_url)
-        expected_observed_mode = "direct" if args.expect_turn_mode == "disabled" else args.expect_turn_mode
-        if observed_turn_mode != expected_observed_mode:
+        expected_observed_mode = {"disabled": "direct", "coturn": "legacy"}.get(args.expect_turn_mode, args.expect_turn_mode)
+        if args.expect_turn_mode != "auto" and observed_turn_mode != expected_observed_mode:
             raise RuntimeError(
                 f"connectivity mode mismatch: expected {expected_observed_mode}, observed {observed_turn_mode}"
             )
+        if expect_v3:
+            assert manifest_v3 is not None
+            v3_turn_mode = _v3_turn_smoke(base_url, manifest_v3)
+            if v3_turn_mode != observed_turn_mode:
+                raise RuntimeError(f"/v3/turn issued {v3_turn_mode} connectivity where /v2/turn issued {observed_turn_mode}")
         relay_available = observed_turn_mode != "direct"
         turn_provider = observed_turn_mode if relay_available else None
         if expect_atlas:
@@ -459,7 +497,7 @@ def main() -> int:
                 "signed-manifest-pin", "metrics",
                 *( ["turn-issuance"] if relay_available else ["direct-stun-only"] ),
                 *( ["cloudflare-turn-safe-urls"] if turn_provider == "cloudflare" else [] ),
-                *( ["v3-two-client", "v3-fail-closed"] if expect_v3 else ["v3-dark"] ),
+                *( ["v3-two-client", "v3-fail-closed", "v3-turn"] if expect_v3 else ["v3-dark"] ),
                 *( ["state-channel-sse-contract"] if expect_v3 else [] ),
                 *( ["atlas-publish-query"] if expect_atlas else [] ),
             ],
@@ -477,7 +515,7 @@ def main() -> int:
         return 1
     print("Realm Network V3 post-cutover smoke: PASS")
     connectivity_label = "direct/STUN-only" if not relay_available else f"TURN/{turn_provider}"
-    print("Checks: V1, V2, signed pins, connectivity, metrics, reconnect, two-client" + (", V3 fail-closed, State Channel SSE" if expect_v3 else ", V3 dark") + (", Atlas" if expect_atlas else ""))
+    print("Checks: V1, V2, signed pins, connectivity, metrics, reconnect, two-client" + (", V3 fail-closed, V3 TURN, State Channel SSE" if expect_v3 else ", V3 dark") + (", Atlas" if expect_atlas else ""))
     print(f"Connectivity mode: {connectivity_label}")
     if args.receipt:
         print(f"Receipt: {args.receipt}")

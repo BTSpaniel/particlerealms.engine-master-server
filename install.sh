@@ -8,6 +8,13 @@
 # Run this once (or again after requirements.txt changes). Use ./start.sh to run the server.
 set -euo pipefail
 cd "$(dirname "$0")"
+PROFILE=auto
+if [[ "${1:-}" == --profile && $# -eq 2 ]]; then
+    PROFILE="$2"
+elif [[ $# -ne 0 ]]; then
+    printf '%s\n' 'Usage: install.sh [--profile auto|pi-aarch64|ubuntu2404-x86_64]' >&2
+    exit 2
+fi
 
 echo
 echo "======================================"
@@ -25,27 +32,13 @@ if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
 fi
 
 echo "Creating isolated Python environment..."
-"$PYTHON_BIN" -m venv .venv
+source deployment/realm-network-v3/runtime_profile.sh
+particle_runtime_profile "$PROFILE" "$PWD"
+"$PYTHON_BIN" deployment/realm-network-v3/prepare_venv.py "$PWD/.venv"
+"$PYTHON_BIN" -m venv --copies .venv
 echo "Installing hash-verified dependencies..."
-ARCH="$(uname -m)"
-PYTHON_VERSION="$(.venv/bin/python -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
-LOCK_ARGS=(-r requirements.lock)
-if [[ "$ARCH" == "aarch64" ]]; then
-    case "$PYTHON_VERSION" in
-        3.12)
-            LOCK_ARGS=(-r requirements-pi.lock)
-            ;;
-        3.13)
-            LOCK_ARGS=(-r requirements.lock -r requirements-pi313-uvloop.lock)
-            ;;
-        *)
-            echo "Error: no hash lock is available for Linux aarch64 CPython $PYTHON_VERSION."
-            echo "Use CPython 3.12 or 3.13; refusing an unverified dependency install."
-            exit 1
-            ;;
-    esac
-fi
-.venv/bin/python -m pip install --require-hashes --only-binary=:all: "${LOCK_ARGS[@]}"
+.venv/bin/python -m pip install --no-cache-dir --require-hashes --only-binary=:all: "${LOCK_ARGS[@]}"
+.venv/bin/python -m pip check
 
 echo
 echo "======================================"

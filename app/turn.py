@@ -14,7 +14,6 @@ import hmac
 import http.client
 import json
 import secrets
-import socket
 import ssl
 import threading
 import time
@@ -25,6 +24,7 @@ from typing import Callable, Protocol
 from .config import Config
 from .metrics import Metrics
 from .strict_json import StrictJsonError, loads_strict
+from .http_deadline import abort_connection as _abort_https_connection
 
 
 CLOUDFLARE_TURN_HOST = "rtc.live.cloudflare.com"
@@ -37,12 +37,14 @@ CLOUDFLARE_TURN_REFRESH_MARGIN_SECONDS = 90
 _CLOUDFLARE_STUN_URLS = frozenset({
     "stun:stun.cloudflare.com:3478",
     "stun:stun.cloudflare.com:53",
+    "stun:stun.cloudflare.com:443",
 })
 _CLOUDFLARE_FILTERED_TURN_URLS = frozenset({
     "turn:turn.cloudflare.com:53?transport=udp",
 })
 _CLOUDFLARE_ALLOWED_TURN_URLS = frozenset({
     "turn:turn.cloudflare.com:3478?transport=udp",
+    "turn:turn.cloudflare.com:443?transport=udp",
     "turn:turn.cloudflare.com:3478?transport=tcp",
     "turn:turn.cloudflare.com:80?transport=tcp",
     "turns:turn.cloudflare.com:5349?transport=tcp",
@@ -88,7 +90,7 @@ class CloudflareTurnTransport(Protocol):
 
 
 class CloudflareTurnHttpTransport:
-    """Small fixed-origin HTTPS transport with no redirects, retries, or proxy env."""
+    """Direct HTTPS transport for the managed TURN endpoint."""
 
     def __init__(
         self,
@@ -128,6 +130,10 @@ class CloudflareTurnHttpTransport:
             )
             abort_timer.daemon = True
             abort_timer.start()
+            connection.auto_open = 0
+            connection.connect()
+            if time.monotonic() >= deadline:
+                raise TurnUnavailableError("Cloudflare TURN request timed out")
             connection.request(
                 "POST",
                 path,
@@ -151,6 +157,8 @@ class CloudflareTurnHttpTransport:
                     content_type=response.getheader("Content-Type", ""),
                     body=b"",
                 )
+            if response.getheader("Content-Encoding") not in (None, "identity"):
+                raise TurnUnavailableError("Cloudflare TURN response is invalid")
             content_length = response.getheader("Content-Length")
             if content_length is not None:
                 try:
@@ -197,19 +205,6 @@ class CloudflareTurnHttpTransport:
                 except OSError:
                     pass
         raise TurnUnavailableError("Cloudflare TURN request failed") from None
-
-
-def _abort_https_connection(connection) -> None:
-    connection_socket = getattr(connection, "sock", None)
-    if connection_socket is not None:
-        try:
-            connection_socket.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-    try:
-        connection.close()
-    except OSError:
-        pass
 
 
 @dataclass(frozen=True)
@@ -409,15 +404,18 @@ class CloudflareTurnProvider:
 class LegacyTurnProvider:
     """Existing local TURN REST and static ICE behavior, unchanged."""
 
-    def __init__(self, config: Config) -> None:
+    def __init__(self, config: Config, *, require_shared_secret: bool = False) -> None:
         self.config = config
+        self.require_shared_secret = require_shared_secret
 
     async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
         del public_key_hex
         current = int(time.time() if now is None else now)
         expires_at = current + self.config.turn_ttl_seconds
-        secret_id, shared_secret = _active_shared_secret(self.config, current)
+        secret_id, shared_secret, secret_expiry = _active_shared_secret(self.config, current)
         if shared_secret:
+            if secret_expiry is not None:
+                expires_at = min(expires_at, secret_expiry)
             urls = _turn_urls(self.config.turn_urls_json)
             prefix = _safe_prefix(self.config.turn_username_prefix)
             username = f"{expires_at}:{prefix}-{secret_id}-{secrets.token_hex(12)}"
@@ -432,6 +430,8 @@ class LegacyTurnProvider:
                 "expiresAt": expires_at,
             }
 
+        if self.require_shared_secret:
+            raise TurnUnavailableError("Configured coturn credentials are unavailable")
         try:
             servers = json.loads(self.config.turn_servers_json)
         except json.JSONDecodeError as exc:
@@ -466,6 +466,18 @@ class DirectStunProvider:
         return None
 
 
+def effective_turn_provider(config: Config) -> str:
+    """Resolve compatibility flags once for issuance, readiness and manifests."""
+    selected = config.turn_provider
+    if selected not in {"auto", "coturn", "cloudflare", "direct"}:
+        raise ValueError("TURN provider must be auto, coturn, cloudflare, or direct")
+    if config.turn_disabled:
+        return "direct"
+    if selected == "auto":
+        return "cloudflare" if config.cloudflare_turn_key_id and config.cloudflare_turn_api_token else "coturn"
+    return selected
+
+
 class TurnCredentialIssuer:
     def __init__(
         self,
@@ -473,16 +485,23 @@ class TurnCredentialIssuer:
         cloudflare_transport: CloudflareTurnTransport | None = None,
         metrics: Metrics | None = None,
     ) -> None:
-        if config.turn_disabled:
+        selection = effective_turn_provider(config)
+        if selection == "direct":
             self.provider: TurnProvider = DirectStunProvider(config)
         else:
             cloudflare_configured = bool(
                 config.cloudflare_turn_key_id and config.cloudflare_turn_api_token
             )
+            if selection == "cloudflare" and not cloudflare_configured:
+                raise ValueError("Cloudflare TURN requires its key ID and API token")
+            if config.turn_provider == "coturn":
+                _turn_urls(config.turn_urls_json)
+                if not _active_shared_secret(config, int(time.time()))[1]:
+                    raise ValueError("coturn requires an active shared-secret configuration")
             self.provider = (
                 CloudflareTurnProvider(config, cloudflare_transport, metrics=metrics)
-                if cloudflare_configured
-                else LegacyTurnProvider(config)
+                if selection == "cloudflare"
+                else LegacyTurnProvider(config, require_shared_secret=config.turn_provider == "coturn")
             )
 
     async def issue(self, public_key_hex: str, now: int | None = None) -> dict:
@@ -592,14 +611,16 @@ def _identity_cache_key(public_key_hex: str) -> str:
     return hashlib.sha256(public_key).hexdigest()
 
 
-def _active_shared_secret(config: Config, now: int) -> tuple[str, str]:
+def _active_shared_secret(config: Config, now: int) -> tuple[str, str, int | None]:
+    strict = config.turn_provider == "coturn"
+    minimum_bytes = 32 if strict else 16
     try:
         entries = json.loads(config.turn_shared_secrets_json)
     except json.JSONDecodeError as exc:
         raise ValueError("PARTICLE_TURN_SHARED_SECRETS_JSON is invalid JSON") from exc
     if not isinstance(entries, list) or len(entries) > 8:
         raise ValueError("PARTICLE_TURN_SHARED_SECRETS_JSON must contain at most eight entries")
-    active: list[tuple[int, str, str]] = []
+    active: list[tuple[int, str, str, int]] = []
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"id", "secret", "activatesAt", "expiresAt"}:
             raise ValueError("TURN shared-secret entries have invalid fields")
@@ -610,19 +631,26 @@ def _active_shared_secret(config: Config, now: int) -> tuple[str, str]:
         if (
             not isinstance(key_id, str) or not 1 <= len(key_id) <= 16
             or not all(character.isalnum() or character in "-_" for character in key_id)
-            or not isinstance(secret, str) or len(secret) < 16
+            or not isinstance(secret, str) or len(secret.encode("utf-8")) < minimum_bytes
+            or (strict and (any(character.isspace() for character in secret) or secret.lower().startswith(("replace", "changeme", "example"))))
             or not isinstance(activates_at, int) or isinstance(activates_at, bool)
             or not isinstance(expires_at, int) or isinstance(expires_at, bool)
+            or expires_at <= activates_at
         ):
             raise ValueError("TURN shared-secret entry is invalid")
-        if activates_at <= now <= expires_at:
-            active.append((activates_at, key_id, secret))
+        if activates_at <= now < expires_at:
+            active.append((activates_at, key_id, secret, expires_at))
     if active:
-        _, key_id, secret = max(active)
-        return key_id, secret
+        _, key_id, secret, expires_at = max(active)
+        return key_id, secret, expires_at
+    if strict and entries:
+        return "", "", None
     if config.turn_shared_secret:
-        return "legacy", config.turn_shared_secret
-    return "", ""
+        secret = config.turn_shared_secret
+        if strict and (len(secret.encode("utf-8")) < minimum_bytes or any(character.isspace() for character in secret) or secret.lower().startswith(("replace", "changeme", "example"))):
+            raise ValueError("coturn requires a non-example shared secret of at least 32 bytes")
+        return "legacy", secret, None
+    return "", "", None
 
 
 def _turn_urls(raw: str) -> list[str]:

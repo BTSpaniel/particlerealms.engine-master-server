@@ -215,6 +215,10 @@ class Hub:
         now = time.monotonic()
         return [sid for sid, expires_at in route.items() if expires_at > now and sid != exclude]
 
+    def route_attachment_is_live(self, session_id: str, route_id: str) -> bool:
+        route = self.routes.get(route_id)
+        return route is not None and route.get(session_id, 0.0) > time.monotonic()
+
     def has_v3_key_hash_on_route(self, key_hash: str, route_id: str) -> bool:
         """True only while a proven V3 identity has a live lease on the route."""
         if not isinstance(key_hash, str) or len(key_hash) != 64:

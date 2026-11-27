@@ -224,6 +224,13 @@ def validate_v3_message(data: dict) -> None:
         route_tag = bounded_text(payload.get("routeTag"), field="payload.routeTag", maximum=64, exact=64)
         if route_tag != route_tag.lower() or any(ch not in "0123456789abcdef" for ch in route_tag):
             raise ProtocolError("bad-route-tag", "payload.routeTag must be lowercase SHA-256 hex")
+    if msg_type == "DISCOVER" and set(payload) == {"routeTag", "targetSessionId"}:
+        if data.get("id") is None:
+            raise ProtocolError("bad-id", "exact session discovery requires a message id")
+        target = bounded_text(payload["targetSessionId"], field="payload.targetSessionId", maximum=32, exact=32)
+        if any(ch not in "0123456789abcdef" for ch in target):
+            raise ProtocolError("bad-session-id", "payload.targetSessionId must be lowercase UUID hex")
+        return
     if msg_type in {"ATTACH_ROUTE", "DETACH_ROUTE", "DISCOVER"}:
         if set(payload) != {"routeTag"}:
             raise ProtocolError("bad-payload", f"{msg_type} requires only payload.routeTag")

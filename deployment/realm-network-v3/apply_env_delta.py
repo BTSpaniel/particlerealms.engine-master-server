@@ -24,7 +24,7 @@ BOUND_KEYS = {
     "PARTICLE_V3_ATLAS_RATE_PER_SECOND",
 }
 
-TURN_MODES = frozenset({"disabled", "cloudflare", "legacy"})
+TURN_MODES = frozenset({"disabled", "direct", "auto", "coturn", "cloudflare", "legacy"})
 
 
 def _boolean(value: str) -> str:
@@ -37,7 +37,7 @@ def _boolean(value: str) -> str:
 def _turn_mode(value: str) -> str:
     lowered = value.lower()
     if lowered not in TURN_MODES:
-        raise ValueError("TURN mode must be exactly disabled, cloudflare, or legacy")
+        raise ValueError("TURN mode must be disabled, direct, auto, coturn, cloudflare, or legacy")
     return lowered
 
 
@@ -131,11 +131,12 @@ def apply_delta(
     updates = {
         **_bounded_defaults(),
         "PARTICLE_ADVERTISE_V3": _boolean(advertise_v3),
-        "PARTICLE_TURN_DISABLED": "true" if selected_turn_mode == "disabled" else "false",
+        "PARTICLE_TURN_DISABLED": values.get("PARTICLE_TURN_DISABLED", "false") if selected_turn_mode == "auto" else ("true" if selected_turn_mode in {"disabled", "direct"} else "false"),
+        "PARTICLE_TURN_PROVIDER": {"disabled": "direct", "legacy": "auto"}.get(selected_turn_mode, selected_turn_mode),
         "PARTICLE_V3_ATLAS_ENABLED": _boolean(atlas_enabled),
         "PARTICLE_V3_ATLAS_MESH_ENABLED": _boolean(atlas_mesh_enabled),
     }
-    if selected_turn_mode == "disabled":
+    if selected_turn_mode in {"disabled", "direct"}:
         updates["PARTICLE_READINESS_REQUIRE_TURN"] = "false"
     if selected_url is not None:
         updates["PARTICLE_PUBLIC_V3_WS_URL"] = selected_url

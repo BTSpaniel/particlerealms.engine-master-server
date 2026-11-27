@@ -13,10 +13,21 @@ from __future__ import annotations
 import asyncio
 import math
 import os
+import sys
 import time
 import threading
-from collections import defaultdict
+from bisect import bisect_right
+from collections import defaultdict, deque
+from contextlib import contextmanager
 from pathlib import Path
+
+
+V3_HANDLER_COUNTERS = (
+    ("provenSessions", "v3_proof_successes"),
+    ("attachAttempts", "v3_attach_attempts"),
+    ("attachAccepted", "v3_attach_accepted"),
+    ("attachRateDenied", "v3_attach_rate_rejections"),
+)
 
 
 class Metrics:
@@ -24,7 +35,7 @@ class Metrics:
         self._lock = threading.Lock()
         self._counters: dict[str, float] = defaultdict(float)
         self._gauges: dict[str, float] = defaultdict(float)
-        self._samples: dict[str, list[float]] = defaultdict(list)
+        self._samples: dict[str, deque[float]] = defaultdict(lambda: deque(maxlen=4096))
 
     def increment(self, name: str, amount: float = 1.0) -> None:
         with self._lock:
@@ -34,14 +45,43 @@ class Metrics:
         with self._lock:
             self._gauges[name] = value
 
+    def record_process_rss(self, value: int, kind: str) -> None:
+        """Record one poll atomically. Both source flags are zero when the poll is unavailable."""
+        with self._lock:
+            self._gauges["process_rss_sample_current"] = int(kind == "current")
+            self._gauges["process_rss_sample_peak_only"] = int(kind == "peak")
+            if value > 0:
+                self._gauges["process_rss_bytes"] = value
+                self._gauges["process_rss_peak_bytes"] = max(self._gauges["process_rss_peak_bytes"], value)
+
     def observe(self, name: str, value: float) -> None:
         if not math.isfinite(value):
             return
         with self._lock:
             samples = self._samples[name]
             samples.append(value)
-            if len(samples) > 4096:
-                del samples[: len(samples) - 4096]
+
+    @contextmanager
+    def measure(self, name: str):
+        """Bounded duration samples plus lifetime counts/max; use static names only.
+
+        Timers include failed/cancelled operations and never consume exceptions.
+        A deque keeps diagnostic retention constant-time on busy request paths.
+        """
+        started, failed = time.perf_counter(), False
+        try:
+            yield
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            elapsed = max(0.0, time.perf_counter() - started)
+            with self._lock:
+                self._samples[name].append(elapsed)
+                self._counters[name + "_observations"] += 1
+                if failed:
+                    self._counters[name + "_failures"] += 1
+                self._gauges[name + "_max"] = max(self._gauges[name + "_max"], elapsed)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -60,22 +100,43 @@ class Metrics:
         with self._lock:
             return float(self._gauges.get(name, 0.0))
 
-    def render_prometheus(self) -> str:
+    def counter_values(self, names: tuple[str, ...]) -> dict[str, float | None]:
+        """Read a fixed counter selection without copying duration samples.
+
+        An unregistered counter remains unavailable; observing it never creates
+        a zero-valued entry or changes metric cardinality.
+        """
+        with self._lock:
+            return {name: self._counters.get(name) for name in names}
+
+    def render_prometheus(self, *, counters=(), gauges=()) -> str:
         snapshot = self.snapshot()
+        snapshot["counters"].update(counters)
+        snapshot["gauges"].update(gauges)
         lines: list[str] = []
         for name, value in sorted(snapshot["counters"].items()):
-            lines.append(f"particle_{_metric_name(name)}_total {value:g}")
+            lines.append(f"particle_{_metric_name(name)}_total {_metric_value(value)}")
         for name, value in sorted(snapshot["gauges"].items()):
-            lines.append(f"particle_{_metric_name(name)} {value:g}")
+            lines.append(f"particle_{_metric_name(name)} {_metric_value(value)}")
         for name, values in sorted(snapshot["samples"].items()):
             metric = f"particle_{_metric_name(name)}"
+            # Sorting the bounded snapshot once avoids rescanning every sample
+            # in Python for each bucket while this async endpoint owns the loop.
+            ordered = sorted(values)
             for boundary in _histogram_boundaries(name):
-                count = sum(value <= boundary for value in values)
+                count = bisect_right(ordered, boundary)
                 lines.append(f'{metric}_bucket{{le="{boundary:g}"}} {count}')
             lines.append(f'{metric}_bucket{{le="+Inf"}} {len(values)}')
             lines.append(f"{metric}_count {len(values)}")
             lines.append(f"{metric}_sum {sum(values):g}")
         return "\n".join(lines) + "\n"
+
+
+def _metric_value(value: float | int) -> str:
+    # Integer counters must survive a scrape exactly, including above six digits.
+    if isinstance(value, int) or isinstance(value, float) and value.is_integer():
+        return str(int(value))
+    return f"{value:g}"
 
 
 def _metric_name(name: str) -> str:
@@ -122,10 +183,7 @@ async def runtime_metrics_loop(metrics: Metrics, interval_seconds: float = 1.0) 
             one_core = max(0.0, (current_cpu - previous_cpu) / wall_delta * 100.0)
             metrics.observe("process_cpu_percent_one_core", one_core)
             metrics.observe("process_cpu_percent", one_core / max(1, os.cpu_count() or 1))
-        rss = _resident_set_bytes()
-        if rss > 0:
-            metrics.gauge("process_rss_bytes", rss)
-            metrics.gauge("process_rss_peak_bytes", max(metrics.gauge_value("process_rss_peak_bytes"), rss))
+        metrics.record_process_rss(*_resident_set_sample())
         open_fds = _open_file_descriptor_count()
         if open_fds >= 0:
             metrics.gauge("process_open_file_descriptors", open_fds)
@@ -137,6 +195,11 @@ async def runtime_metrics_loop(metrics: Metrics, interval_seconds: float = 1.0) 
 
 
 def _resident_set_bytes() -> int:
+    return _resident_set_sample()[0]
+
+
+def _resident_set_sample() -> tuple[int, str]:
+    """Current Windows working set or procfs RSS, with a peak-only rusage fallback."""
     if os.name == "nt":
         try:
             import ctypes
@@ -168,22 +231,27 @@ def _resident_set_bytes() -> int:
             ]
             get_process_memory_info.restype = wintypes.BOOL
             process = get_current_process()
-            if get_process_memory_info(process, ctypes.byref(counters), counters.cb):
-                return int(counters.WorkingSetSize)
+            if get_process_memory_info(process, ctypes.byref(counters), counters.cb) and counters.WorkingSetSize:
+                return int(counters.WorkingSetSize), "current"
         except (AttributeError, OSError, ValueError):
             pass
     try:
         statm = Path("/proc/self/statm").read_text(encoding="ascii").split()
-        return int(statm[1]) * os.sysconf("SC_PAGE_SIZE")
+        value = int(statm[1]) * os.sysconf("SC_PAGE_SIZE")
+        if value > 0:
+            return value, "current"
     except (FileNotFoundError, OSError, ValueError, IndexError, AttributeError):
         pass
     try:
         import resource
 
         value = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
-        return value if os.name == "darwin" else value * 1024
+        if value > 0:
+            # Darwin reports bytes; the existing Linux/BSD fallback converts KiB.
+            return (value if sys.platform == "darwin" else value * 1024), "peak"
     except (ImportError, OSError, ValueError):
-        return 0
+        pass
+    return 0, "unavailable"
 
 
 def _open_file_descriptor_count() -> int:

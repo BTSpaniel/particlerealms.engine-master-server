@@ -5,9 +5,79 @@ credential, and trusted-node mesh service. It is a doorway, not gameplay
 authority: rendezvous state is ephemeral, V2 routes are opaque, and signaling
 payloads are HPKE ciphertext the service cannot inspect.
 
+It can also run the Particle settlement ledger (`settlement/`) in the same
+process. The ledger is opt-in and is the service's one durable store: a SQLite
+database in the state directory, serving `/api/currency/v1` (see
+`deployment/realm-network-v3/RUNBOOK.md`, section 9).
+
+Settlement V2 responses sign `ledgerId` and a required `requestDigest`, calculated
+from the exact request body with domain `particle-currency.request` and schema
+equal to that request's format. Clients verify the digest against their original
+request before accepting either success or rejection. Request IDs alone do not
+identify a Passport's operation. V1 wire fields remain unchanged; a wallet that
+has adopted a verified ledger reconciles saved V1 payments through a fresh V2
+`wallet.operation` query and retains not-found originals until a verified terminal
+outcome, including verified expiry without a commit. It never silently replaces
+or directly retries legacy payments. Historical stored
+receipts are preserved, and retried V2 responses receive the required binding.
+Ordinary signed envelopes and results are bounded to 256 KiB. Only
+`wallet.operation` permits a 540,672-byte envelope, so one complete original
+request and the current identity proof can coexist; each remains independently
+bounded to 256 KiB. This allowance does not apply to another monetary command.
+
+The optional `particle-bft-v1` backend runs our first-party consensus engine in
+the master process, with no CometBFT executable. Its explicit consensus genesis
+pins four equally weighted Ed25519 validators, the existing financial ledger
+identity, execution configuration hash, and initial state hash. Three validators
+must certify each block. Losing two validators pauses settlement. The original
+financial genesis and receipts remain application data; changing endpoints does
+not change their ledger identity. This backend retains the executor's
+`financial-only-v1` feature profile, reported by the currency status endpoint.
+
+Select it with `PARTICLE_QUORUM_CONFIG_FILE` using
+`particle-currency-quorum-node-v2` (embedded validator) or
+`particle-currency-quorum-gateway-v2` (gateway to approved replicas), with explicit
+`protocol: "particle-bft-v1"`. The exact schemas are in
+[`settlement/quorum_config.py`](settlement/quorum_config.py). Node configuration
+requires the existing `settlement` settings, original `financialGenesis`, a
+`trust` descriptor containing the complete consensus genesis, a private Ed25519
+key file, and exactly three approved validator/URL pairs. Gateway configuration
+requires `networkId`, `ledgerId`, one to four `endpoints`, and the same `trust`.
+Both require explicit `enabled`. This does not generate validator keys, balances, prices,
+membership, or a migration. A database previously committed by another backend
+is refused; legacy Comet configurations and proofs retain their original path.
+
+Wallet responses contain transaction inclusion and signed commit certificates
+for heights H and H+1, where H+1 commits H's deterministic execution results.
+The Python and browser verifiers share a conformance vector and reject unknown
+engines, expired trust, changed ledger identity, and tampered results. The
+versioned wire contract is in
+[`settlement/particle_finality.py`](settlement/particle_finality.py). Signing state
+and ledger commits are durable in one SQLite database. Missing or inconsistent
+native journals refuse startup. Restoring an old complete database snapshot with
+the same validator key is unsafe: local consistency checks cannot prove that key
+never signed later votes. Independent-host and real disk-failure qualification
+remain necessary before production validator admission.
+
 `/v1/ws` and `particle-discovery/1` remain available for explicit legacy
 compatibility. V2 pin, manifest, or integrity failure never triggers an
 automatic downgrade.
+
+## Hosted discovery
+
+The public discovery service runs on Ubuntu 24.04 LTS. The R8 move from the
+Raspberry Pi preserved the signing identity that clients already trust.
+Use [status](https://discovery.particlerealms.online/status) for the service
+version and [readiness](https://discovery.particlerealms.online/readyz) for a
+probe that returns HTTP 204 when ready. Cloudflare Tunnel carries discovery
+traffic to the service. Cloudflare Realtime TURN relays peer traffic when
+clients need it.
+
+The master, nginx edge and tunnel start at boot and restart on failure.
+The hosted VPS has a 60-second kernel panic recovery delay. Ubuntu can
+schedule required update reboots for 04:00 UTC after checking for logged-in
+OS users. Active game sessions may still experience an interruption.
+See the [changelog](CHANGELOG.md) for the release checks and their scope.
 
 ## Interfaces
 
@@ -18,6 +88,7 @@ automatic downgrade.
 | `GET /v2/manifest` | public | signed canonical node identity and endpoints |
 | `POST /v2/admission` | public, rate limited | short-lived grant bound to a P-256 identity key |
 | `POST /v2/turn` | admitted clients | expiring TURN-only ICE server configuration |
+| `POST /v3/turn` | V3-admitted clients | the same expiring ICE configuration, for a V3 grant (signed V3 manifest: `turnV3`) |
 | `/v1/ws` | compatibility | preserved `particle-discovery/1` protocol |
 | `/v2/ws` | public | secure session, opaque route, directed encrypted signaling |
 | `/v2/node` | trusted nodes | `particle-node/1`; deploy behind inbound mTLS enforcement |
@@ -27,6 +98,9 @@ automatic downgrade.
 | `POST /_api/state-channels/v1/{channel}/messages` | leased authority | projections/receipts; the relay never executes app reducers |
 | `GET /_api/state-channels/v1/{channel}/snapshot` | leased route members | latest ephemeral authoritative projection |
 | `GET /metrics` | loopback/admin token | Prometheus metrics without route/client identifiers |
+| `GET /api/currency/v1/status`, `GET /api/currency/v1/supply` | public, settlement configured | settlement status and money report, signed by the settlement key |
+| `POST /api/currency/v1/*` | Passport-signed requests, settlement configured | the ledger's wallet, transfer, compute, hosting, resource, demand, and exchange actions |
+| `POST /v3/consensus` | native quorum configured; signed validator messages, authenticated financial requests | bounded first-party consensus transport and finalized proof retrieval |
 
 V2 uses `HELLO(grant, identityKey, encryptionKey) -> CHALLENGE -> PROVE ->
 SESSION_READY`. Peers receive only session ID, HPKE public key, and key ID for
@@ -35,9 +109,10 @@ use RFC 9180 P-256/HKDF-SHA-256/AES-128-GCM.
 
 ## Quick start (Python 3.11+)
 
-The installers create a dedicated `.venv` and install fully pinned,
-hash-verified dependencies. CPython 3.12 on Linux aarch64 uses
-`requirements-pi.lock`; other supported hosts use `requirements.lock`.
+The installers create a dedicated `.venv` and verify package hashes.
+On Ubuntu 24.04 x86_64, the Linux installer requires CPython 3.12 and selects
+`requirements-ubuntu2404-x86_64.lock`. On aarch64 it selects the Pi lock for
+CPython 3.12 or the base lock and uvloop supplement for CPython 3.13.
 
 ```bat
 install.bat
@@ -50,11 +125,11 @@ chmod +x install.sh start.sh
 ./start.sh
 ```
 
-Manual equivalent on Linux/macOS:
+Manual example for Ubuntu 24.04 x86_64 with CPython 3.12:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-pi.lock
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements-ubuntu2404-x86_64.lock
 .venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8080 \
   --workers 1 --ws websockets --ws-max-size 65536 --ws-max-queue 16 --ws-ping-interval 25 \
   --ws-ping-timeout 20 --ws-per-message-deflate false --limit-concurrency 192 \
@@ -82,8 +157,13 @@ curl -s http://127.0.0.1:8080/v2/manifest
 ```bash
 python -m venv .venv-dev
 .venv-dev/bin/python -m pip install -r requirements-dev.txt
-.venv-dev/bin/python -m pytest -q
+.venv-dev/bin/python -m pytest -q tests/test_v3.py tests/test_turn.py tests/test_state_channels.py tests/test_settlement_in_process.py
 ```
+
+This runs standalone server checks for discovery, TURN, channels and
+settlement. Full release qualification also uses WebOS clients and network
+test drivers from the parent Particle Realms project. The changelog records
+the private staging results for the published server source.
 
 ## Configuration
 
@@ -106,10 +186,18 @@ keys outside the repository.
 | `PARTICLE_ADMISSION_RATE_PER_SECOND` | 2 | sustained per-address admission rate |
 | `PARTICLE_ADMISSION_GLOBAL_BURST` | 256 | process-wide admission burst |
 | `PARTICLE_ADMISSION_GLOBAL_PER_SECOND` | 32 | sustained process-wide admission rate |
-| `PARTICLE_TURN_RATE_BURST` | 20 | per-address TURN credential request burst |
+| `PARTICLE_TURN_RATE_BURST` | 20 | per-address TURN credential request burst (`/v2/turn` and `/v3/turn` together) |
 | `PARTICLE_TURN_RATE_PER_SECOND` | 1 | sustained per-address TURN request rate |
 | `PARTICLE_TURN_GLOBAL_BURST` | 128 | process-wide TURN request burst |
 | `PARTICLE_TURN_GLOBAL_PER_SECOND` | 16 | sustained process-wide TURN request rate |
+| `PARTICLE_SETTLEMENT_CONFIG_FILE` | empty | settlement section JSON (`enabled: true`, `networkId`, `databasePath`, …); set, it mounts `/api/currency/v1` and opens the ledger |
+| `PARTICLE_SETTLEMENT_KEY_FILE` | empty | the settlement service's P-256 key, apart from the node key; required with the config file |
+| `PARTICLE_QUORUM_CONFIG_FILE` | empty | explicit quorum backend/trust configuration; mutually exclusive with authoritative-service configuration |
+| `PARTICLE_SETTLEMENT_PERSISTENT_WRITER` | false | with a local settlement config, reuse one serialized SQLite writer until shutdown. Requires a serialized SQLite build and retains per-transaction WAL, FULL synchronization and storage admission. |
+| `PARTICLE_SETTLEMENT_RATE_BURST` | 120 | per-address settlement request burst |
+| `PARTICLE_SETTLEMENT_RATE_PER_SECOND` | 10 | sustained per-address settlement request rate |
+| `PARTICLE_SETTLEMENT_GLOBAL_BURST` | 512 | process-wide settlement request burst |
+| `PARTICLE_SETTLEMENT_GLOBAL_PER_SECOND` | 64 | sustained process-wide settlement request rate |
 | `PARTICLE_SIGNAL_GLOBAL_BURST` | 512 | process-wide signed-signal verification burst |
 | `PARTICLE_SIGNAL_GLOBAL_PER_SECOND` | 256 | sustained process-wide ECDSA signal verification rate |
 | `PARTICLE_MESSAGE_GLOBAL_BURST` | 2048 | process-wide pre-parse WebSocket message burst |
@@ -253,11 +341,13 @@ fallback configuration is separate and unchanged.
 ## Deployment
 
 - Raspberry Pi reference: `PI5_SETUP.md`
-- systemd: `systemd/particle-masterserver.service`
+- systemd: `systemd/particle-masterserver.service`; its one writable path is the
+  state directory `/var/lib/particle-masterserver`, used only by the opt-in
+  settlement ledger
 - Cloudflare Tunnel example: `cloudflared/config.yml.example`
 - Direct/STUN-only: explicit rollback/diagnostic mode; no relay credentials,
   provider request, inbound relay forwarding, or relay availability
-- Cloudflare Realtime TURN: r7 managed relay; credentials stay in the
+- Cloudflare Realtime TURN: r7/r8 managed relay; credentials stay in the
   backend environment and outbound HTTPS replaces inbound relay forwarding
 - coturn allocation/bandwidth/peer-network hardening:
   `coturn/turnserver.conf.example` (optional self-hosted/rollback provider)

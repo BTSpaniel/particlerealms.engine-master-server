@@ -4,12 +4,15 @@
 
 import asyncio
 import json
+import random
 import time
+from unittest.mock import patch
 
 from app.config import Config
 from app.hub import Hub
 from app.metrics import Metrics
-from app.node_mesh import NodeMesh
+from app.node_mesh import NodeMesh, TrustedNode
+from app import node_mesh as node_mesh_module
 from app.trust import NodeTrust
 
 
@@ -284,3 +287,100 @@ def test_trusted_mesh_rejects_more_than_eight_total_nodes():
         assert False, "expected configured node ceiling"
     except ValueError as error:
         assert "seven remote" in str(error)
+
+
+def _reconnect_trace(draw, *, waits=9, successful_last=False):
+    """Exercise the production reconnect loop without sockets or real sleeps."""
+    async def run():
+        mesh, remote = _mesh("node-a"), _mesh("node-b")
+        node = TrustedNode("node-b", "wss://b.example/v2/node", remote.trust.key_id)
+        mesh.trusted[node.node_id] = node
+        offered, bounds, delays, connected = [], [], [], []
+        socket = _Socket()
+        async def receive(): return json.dumps(remote._hello_message())
+        socket.recv = receive
+        class Connection:
+            async def __aenter__(self):
+                if not successful_last or len(offered) != waits: raise OSError("Controlled unavailable peer")
+                return socket
+            async def __aexit__(self, *_): return None
+        def connect(url, **options):
+            offered.append((url, options))
+            return Connection()
+        def uniform(low, high):
+            bounds.append((low, high))
+            return draw(low, high)
+        async def sleep(delay):
+            delays.append(delay)
+            if len(delays) == waits: mesh._stopping = True
+        async def connection_loop(node_id, websocket):
+            connected.append((node_id, websocket))
+        tls = object()
+        try:
+            with patch.object(node_mesh_module.websockets, "connect", connect), patch.object(random, "uniform", uniform), \
+                 patch.object(node_mesh_module.asyncio, "sleep", sleep), patch.object(mesh, "_ssl_context", return_value=tls), \
+                 patch.object(mesh, "_connection_loop", connection_loop):
+                await mesh._connect_forever(node)
+            assert all(url == node.url and options == {"ssl": tls, "max_size": mesh.config.max_frame_bytes,
+                "max_queue": 16, "open_timeout": 10, "compression": None} for url, options in offered)
+            return bounds, delays, len(offered), connected, mesh.metrics.counter_values(("node_mesh_connection_failures",))
+        finally:
+            await mesh.stop()
+    return asyncio.run(run())
+
+
+def test_reconnect_jitter_preserves_exponential_bounds_without_a_point_mass_at_the_cap():
+    seeded = random.Random(3417)
+    bounds, delays, offered, connected, metrics = _reconnect_trace(seeded.uniform)
+    assert bounds == [(0.8, 1.2), (1.6, 2.4), (3.2, 4.8), (6.4, 9.6), (12.8, 19.2), *[(24.0, 30.0)] * 4]
+    assert all(low <= delay <= high and 0 < delay <= 30 for delay, (low, high) in zip(delays, bounds))
+    assert len(set(delays[5:])) == 4 and all(delay < 30 for delay in delays[5:])
+    assert offered == len(delays) == 9 and not connected
+    assert metrics["node_mesh_connection_failures"] == 9
+
+
+def test_reconnect_jitter_inclusive_rng_edges_stay_positive_and_never_exceed_thirty_seconds():
+    for fraction in (0, .5, 1):
+        bounds, delays, *_ = _reconnect_trace(lambda low, high: low + (high - low) * fraction)
+        assert len(bounds) == len(delays) == 9
+        assert all(0 < value <= 30 and low <= value <= high for value, (low, high) in zip(delays, bounds))
+        assert delays[-1] == 24 + 6 * fraction
+
+
+def test_reconnect_jitter_resets_only_after_a_verified_peer_connection():
+    bounds, delays, offered, connected, metrics = _reconnect_trace(lambda low, high: (low + high) / 2,
+        waits=5, successful_last=True)
+    assert bounds == [(0.8, 1.2), (1.6, 2.4), (3.2, 4.8), (6.4, 9.6), (0.8, 1.2)]
+    assert delays == [1, 2, 4, 8, 1]
+    assert offered == 5 and len(connected) == 1 and connected[0][0] == "node-b"
+    assert metrics["node_mesh_connection_failures"] == 4
+
+
+def test_stop_cancels_the_actual_capped_reconnect_sleep_without_another_attempt():
+    async def run():
+        mesh = _mesh("node-a"); entered, cancelled = asyncio.Event(), []
+        attempts = []
+        original_sleep = asyncio.sleep
+        class Connection:
+            async def __aenter__(self): raise OSError("Controlled unavailable peer")
+            async def __aexit__(self, *_): return None
+        def connect(*args, **kwargs): attempts.append(1); return Connection()
+        async def sleep(delay):
+            if delay < 24:
+                await original_sleep(0)
+                return
+            entered.set()
+            try: await original_sleep(delay)
+            except asyncio.CancelledError: cancelled.append(True); raise
+        with patch.object(node_mesh_module.websockets, "connect", connect), patch.object(random, "uniform", lambda low, high: high), \
+             patch.object(node_mesh_module.asyncio, "sleep", sleep), patch.object(mesh, "_ssl_context", return_value=object()):
+            task = asyncio.create_task(mesh._connect_forever(mesh.trusted["node-b"]))
+            mesh._tasks.append(task)
+            try:
+                await asyncio.wait_for(entered.wait(), .5)
+                assert len(attempts) == 6
+                await asyncio.wait_for(mesh.stop(), .5)
+                assert task.cancelled() and cancelled == [True] and len(attempts) == 6
+            finally:
+                await mesh.stop()
+    asyncio.run(run())

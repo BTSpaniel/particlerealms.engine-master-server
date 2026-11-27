@@ -1,0 +1,15 @@
+{
+  "canonicalProject": "/srv/particle-realms",
+  "budgetBytes": 5000000000,
+  "minimumFreeBytes": 20000000000,
+  "roots": [
+    "/opt/particle-masterserver",
+    "/opt/particle-masterserver-stage",
+    "/var/lib/particle-masterserver",
+    "/var/backups/particle-masterserver",
+    "/var/cache/particle-masterserver",
+    "/var/log/particle-masterserver",
+    "/var/lib/particle-turn",
+    "/etc/particle-masterserver"
+  ]
+}

@@ -6,6 +6,21 @@ SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
 # Realm Network V3 one-shot cutover runbook
 
+For the current Ubuntu VPS deployment use [VPS_SETUP.md](VPS_SETUP.md). Server
+provisioning and step 10 run on the server only. Both current cutover and rollback
+scripts require admission through `storage_guard.py`; historical r9 command
+examples below describe the earlier Pi handoff and are not current executable
+deployment instructions. Regenerate the source-bound release before deployment.
+
+Before any current cutover, the server owner must inventory enabled optional
+Python features and their installed versions on the existing host. Preserve used
+features in a separately verified, hash-locked Ubuntu/Pi target profile; otherwise
+stop before claiming parity. In particular, the base runtime does not include
+OpenCV's optional QR encoder. Payment-request URIs remain available, but three
+optional QR skips leave QR generation unqualified and must not be reported as
+passing feature coverage. Follow the inventory gate in `VPS_SETUP.md`; do not
+install global packages or infer old-Pi capabilities from a fresh VPS.
+
 ## Authority and stop conditions
 
 Only the server owner runs the Pi section. Stop before cutover if any command
@@ -17,19 +32,23 @@ Realtime TURN credentials for zero-setup browser reachability. Never copy
 anything from `/etc/particle-masterserver/` into the handoff directory or
 archive.
 
-The frozen release identifier in this runbook is `2026.08.02-r7`; it
-supersedes the r1 through r6 archives, which must not be deployed. The
+The frozen release identifier in this runbook is `2026.10.24-r9`; it
+supersedes the r1 through r8 archives, which must not be deployed. Over r7 it
+adds State Channel message version 2 (which current clients send),
+`POST /v3/turn` (the `/v2/turn` ICE configuration for V3 grants) with its edge
+rule, and the opt-in settlement ledger (section 9), which runs in the same
+process with its own state directory and edge rules. The
 frozen public endpoint is
 `wss://discovery.particlerealms.online/v3/ws`. If the final release identifier
 changes, use the identifier printed by its archive manifest consistently.
 
 ## 1. Local evidence and immutable archive
 
-Run from `C:\Coding\game`:
+Run from the root of the full Particle Realms checkout:
 
 ```powershell
-$version = "2026.08.02-r7"
-$output = "C:\realm-network-v3-release-r7"
+$version = "2026.10.24-r9"
+$output = "C:\realm-network-v3-release-r9"
 New-Item -ItemType Directory -Path $output -ErrorAction Stop
 python Masterserver/deployment/realm-network-v3/record_local_tests.py --output "$output\realm-network-v3-$version-test-receipt.json"
 python Masterserver/deployment/realm-network-v3/build_release.py --version $version --test-receipt "$output\realm-network-v3-$version-test-receipt.json" --output-dir $output
@@ -40,11 +59,11 @@ Expected output:
 ```text
 Realm Network V3 test receipt: PASS
 Source digest: 64 lowercase hexadecimal characters
-Receipt: C:\realm-network-v3-release-r7\realm-network-v3-2026.08.02-r7-test-receipt.json
-Realm Network V3 release archive: C:\realm-network-v3-release-r7\particle-masterserver-realm-network-v3-2026.08.02-r7.tar.gz
+Receipt: C:\realm-network-v3-release-r9\realm-network-v3-2026.10.24-r9-test-receipt.json
+Realm Network V3 release archive: C:\realm-network-v3-release-r9\particle-masterserver-realm-network-v3-2026.10.24-r9.tar.gz
 SHA-256: 64 lowercase hexadecimal characters
-Manifest: C:\realm-network-v3-release-r7\particle-masterserver-realm-network-v3-2026.08.02-r7.manifest.json
-Checksum file: C:\realm-network-v3-release-r7\particle-masterserver-realm-network-v3-2026.08.02-r7.sha256
+Manifest: C:\realm-network-v3-release-r9\particle-masterserver-realm-network-v3-2026.10.24-r9.manifest.json
+Checksum file: C:\realm-network-v3-release-r9\particle-masterserver-realm-network-v3-2026.10.24-r9.sha256
 ```
 
 The receipt includes `masterserver-pytest`, `mesh-evidence-pytest`,
@@ -56,7 +75,7 @@ The receipt includes `masterserver-pytest`, `mesh-evidence-pytest`,
 `physicalPiContacted: false`.
 
 The explicit no-TURN Chromium gate must contain the exact success line
-`tests/network/no-turn-browser-test.html: PASSED 13 checks passed`. Receipt,
+`tests/network/no-turn-browser-test.html: PASSED 15 checks passed`. Receipt,
 internal release manifest, and external archive manifest use their `/2` schema
 and bind SHA-256 evidence for the V3 daemon and fallback path, lazy route
 leases, lifecycle-aware mesh transport, signed authority coordination,
@@ -65,7 +84,7 @@ browser gates. The client files are evidence inputs only; the complete browser
 OS is not added to the Pi archive.
 
 The R7 endpoint gate must contain the exact success line
-`tests/network/particle-endpoint-r7-runtime-test.html: PASSED 8 R7 endpoint checks passed`.
+`tests/network/particle-endpoint-r7-runtime-test.html: PASSED 11 R7 endpoint checks passed`.
 It binds protocol negotiation, endpoint reachability, default SSE leases, and
 verified multi-provider swarm retry/cache behavior into the release receipt.
 
@@ -78,17 +97,17 @@ separately; its verified copy is already inside the archive.
 
 ```bash
 cd /tmp/realm-network-v3-handoff
-RELEASE=particle-masterserver-realm-network-v3-2026.08.02-r7
+RELEASE=particle-masterserver-realm-network-v3-2026.10.24-r9
 sha256sum -c "$RELEASE.sha256"
 tar --no-same-owner --no-same-permissions -xzf "$RELEASE.tar.gz"
-python3 "$RELEASE/Masterserver/deployment/realm-network-v3/verify_bundle.py" "$PWD/$RELEASE" --expected-version 2026.08.02-r7
+python3 "$RELEASE/Masterserver/deployment/realm-network-v3/verify_bundle.py" "$PWD/$RELEASE" --expected-version 2026.10.24-r9
 ```
 
 Expected output:
 
 ```text
-particle-masterserver-realm-network-v3-2026.08.02-r7.tar.gz: OK
-Bundle verification: PASS (version 2026.08.02-r7, N files)
+particle-masterserver-realm-network-v3-2026.10.24-r9.tar.gz: OK
+Bundle verification: PASS (version 2026.10.24-r9, N files)
 Persistent key policy: PASS (/etc/particle-masterserver is external and absent)
 ```
 
@@ -105,7 +124,7 @@ printed output, or archive content. The mandatory cutover argument
 `--turn-mode cloudflare` writes `PARTICLE_TURN_DISABLED=false` and
 `PARTICLE_READINESS_REQUIRE_TURN=true` into the staged environment.
 
-Use the existing authenticated zone-management process to apply the seven rules
+Use the existing authenticated zone-management process to apply all ten rules
 from `config/cloudflare-waf-v3-rules.json`. The Tunnel ingress file does not
 change. Confirm the exact `/v2/node` deny remains before the public hostname
 catch-all. This manual provider step intentionally has no script because zone
@@ -119,7 +138,7 @@ rules only and have no TURN dependency.
 ## 4. Run the non-mutating preflight
 
 ```bash
-sudo bash "$PWD/$RELEASE/Masterserver/deployment/realm-network-v3/scripts/preflight.sh" --bundle-root "$PWD/$RELEASE" --version 2026.08.02-r7 --turn-mode cloudflare
+sudo bash "$PWD/$RELEASE/Masterserver/deployment/realm-network-v3/scripts/preflight.sh" --bundle-root "$PWD/$RELEASE" --version 2026.10.24-r9 --turn-mode cloudflare
 ```
 
 Expected final output:
@@ -144,7 +163,7 @@ hard stop; do not activate V3 and do not infer trust from the online manifest.
 ```bash
 sudo bash "$PWD/$RELEASE/Masterserver/deployment/realm-network-v3/scripts/cutover.sh" \
   --bundle-root "$PWD/$RELEASE" \
-  --version 2026.08.02-r7 \
+  --version 2026.10.24-r9 \
   --public-v3-ws-url wss://discovery.particlerealms.online/v3/ws \
   --advertise-v3 true \
   --turn-mode cloudflare \
@@ -153,7 +172,7 @@ sudo bash "$PWD/$RELEASE/Masterserver/deployment/realm-network-v3/scripts/cutove
 ```
 
 The script installs hash-locked dependencies in
-`/opt/.particle-masterserver-stage-2026.08.02-r7` while V1/V2 are still live,
+`/opt/.particle-masterserver-stage-2026.10.24-r9` while V1/V2 are still live,
 backs up the current app and configuration under a UTC timestamp in
 `/var/backups/particle-masterserver`, stops only the masterserver, swaps both
 directories with same-filesystem renames, restarts, and runs the smoke suite.
@@ -165,10 +184,10 @@ Expected final output:
 
 ```text
 Realm Network V3 post-cutover smoke: PASS
-Checks: V1, V2, signed pins, connectivity, metrics, reconnect, two-client, V3 fail-closed, State Channel SSE, Atlas
+Checks: V1, V2, signed pins, connectivity, metrics, reconnect, two-client, V3 fail-closed, V3 TURN, State Channel SSE, Atlas
 Connectivity mode: cloudflare
 Cutover complete: PASS
-Release version: 2026.08.02-r7
+Release version: 2026.10.24-r9
 Backup ID: YYYYMMDDTHHMMSSZ
 V1/V2 remained active; V3 advertisement is true; Atlas is true.
 Connectivity mode: cloudflare
@@ -198,7 +217,7 @@ Expected output:
 
 ```text
 Realm Network V3 post-cutover smoke: PASS
-Checks: V1, V2, signed pins, connectivity, metrics, reconnect, two-client, V3 fail-closed, State Channel SSE, Atlas
+Checks: V1, V2, signed pins, connectivity, metrics, reconnect, two-client, V3 fail-closed, V3 TURN, State Channel SSE, Atlas
 Connectivity mode: cloudflare
 Receipt: /var/backups/particle-masterserver/post-cutover-YYYYMMDDTHHMMSSZ.json
 ```
@@ -300,3 +319,75 @@ old release, its error trap attempts forward recovery using the preserved new
 tree and configuration. Inspect `journalctl -u particle-masterserver`, keep V3
 dark, and do not make another directory swap until one version passes
 `/readyz` and the V1/V2 status assertion.
+
+## 9. Optional: the settlement ledger
+
+The Particle settlement ledger (`Masterserver/settlement`) can run in the
+Masterserver process. It stays off until its configuration is named, and while
+it is off the service keeps no durable state. When on, it is the one durable
+store: a SQLite database in WAL mode in the service's state directory,
+`/var/lib/particle-masterserver`. systemd creates that directory for the
+`particle` user (`StateDirectory=`), and it is the only path the unit can
+write. The ledger serves `/api/currency/v1/*` under its own per-address and
+process-wide budgets; the edge rules `particle-settlement-api` and
+`particle-settlement-method-boundary` in `cloudflare-waf-v3-rules.json` bound
+the same path at Cloudflare.
+
+Enable it after a passing cutover:
+
+1. Create the settlement service key, apart from the node signing key:
+
+   ```bash
+   sudo -u particle /opt/particle-masterserver/.venv/bin/python /opt/particle-masterserver/generate_signing_key.py --output /etc/particle-masterserver/settlement-signing-key.pem
+   ```
+
+   The generator writes the key with mode 0600.
+
+2. Write `/etc/particle-masterserver/settlement.json`, owned by `particle`
+   with mode 0600. It holds one JSON object in the settlement section format:
+   `enabled: true`, `networkId`, `databasePath`
+   (`/var/lib/particle-masterserver/settlement.sqlite3`), `asset`,
+   `treasuryPassportId`, `genesisAmount`, `policy`, `operators`,
+   `transfersEnabled`, `computeEnabled`, and optionally `prs`. There are no
+   default funds, prices, or operators. The network id, asset, treasury,
+   genesis amount, and service key are fixed at the first start; a later
+   change stops the service (`immutable-genesis-config-changed`).
+
+3. Add two lines to `/etc/particle-masterserver.env`:
+
+   ```text
+   PARTICLE_SETTLEMENT_CONFIG_FILE=/etc/particle-masterserver/settlement.json
+   PARTICLE_SETTLEMENT_KEY_FILE=/etc/particle-masterserver/settlement-signing-key.pem
+   ```
+
+   The budgets default to a burst of 120 and 10 requests per second per
+   address, and 512 and 64 per second for the process
+   (`PARTICLE_SETTLEMENT_RATE_BURST`, `PARTICLE_SETTLEMENT_RATE_PER_SECOND`,
+   `PARTICLE_SETTLEMENT_GLOBAL_BURST`, `PARTICLE_SETTLEMENT_GLOBAL_PER_SECOND`).
+
+4. Run the preflight (section 4). It checks that both files are regular files
+   under `/etc/particle-masterserver` with mode 0600 or 0640, that the key is
+   P-256 and is not the node key, and that `databasePath` lies directly in the
+   state directory. Then restart and check the signed status:
+
+   ```bash
+   sudo systemctl restart particle-masterserver
+   curl -fsS http://127.0.0.1:8080/api/currency/v1/status
+   ```
+
+   Clients need the service URL, the `networkId`, and the
+   `servicePublicKeyHex` this status reports.
+
+Back up the ledger before every cutover or rollback. SQLite's backup API copies
+a consistent snapshot while the service runs:
+
+```bash
+sudo /opt/particle-masterserver/.venv/bin/python -c "import sqlite3,sys; sqlite3.connect(sys.argv[1]).backup(sqlite3.connect(sys.argv[2]))" /var/lib/particle-masterserver/settlement.sqlite3 /var/backups/particle-masterserver/settlement-$(date -u +%Y%m%dT%H%M%SZ).sqlite3
+```
+
+Cutover and rollback never touch `/var/lib/particle-masterserver`, so the
+ledger outlives both. A rollback restores the environment file from before the
+cutover, which turns settlement off again if it was enabled later. Schema
+migrations only add, and a release refuses a ledger that a newer release has
+migrated (`DatabaseSchemaTooNewError`): roll the ledger back from its backup
+together with the release.

@@ -20,6 +20,21 @@ build/
 *.local
 cloudflared/config.yml
 systemd/*.local.service
+/work/
+*.env
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*.db
+*.db-journal
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
 
 # Tooling
 .deepeval/

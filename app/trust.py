@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import time
+import uuid
 from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -18,6 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, utils as ec_utils
 from .canonical import canonical_json_bytes
 from .config import Config
 from .session_crypto import verify_signature
+from .verified_signature_cache import VerifiedSignatureCache
 
 
 def _raw_signature(private_key, payload: bytes) -> bytes:
@@ -33,6 +35,7 @@ def _manifest_refresh_margin(ttl_seconds: int) -> int:
 
 class NodeTrust:
     def __init__(self, config: Config):
+        self.instance_id = uuid.uuid4().hex
         self.config = config
         self.private_key = self._load_private_key()
         self.public_key_raw = self.private_key.public_key().public_bytes(
@@ -40,6 +43,7 @@ class NodeTrust:
             serialization.PublicFormat.UncompressedPoint,
         )
         self.key_id = hashlib.sha256(self.public_key_raw).hexdigest()
+        self._verified_signatures = VerifiedSignatureCache()
         self.started_at = int(time.time())
         if not self.config.signing_key_activates_at <= self.started_at <= self.config.signing_key_expires_at:
             raise RuntimeError("configured node signing key is outside its activation window")
@@ -77,7 +81,12 @@ class NodeTrust:
         except (TypeError, ValueError):
             return False
         key = expected_key_raw or self.public_key_raw
-        return len(signature) == 64 and verify_signature(key, canonical_json_bytes(signed["payload"]), signature)
+        return len(signature) == 64 and self._verified_signatures.verify(
+            key, canonical_json_bytes(signed["payload"]), signature, verify_signature,
+        )
+
+    def signature_cache_metrics(self):
+        return self._verified_signatures.metrics()
 
     def manifest(self, now: int | None = None) -> dict:
         issued_at = int(time.time() if now is None else now)
@@ -143,6 +152,7 @@ class NodeTrust:
             "http": self.config.public_base_url.rstrip("/"),
             "websocketV3": self.config.public_v3_ws_url,
             "admissionV3": f"{self.config.public_base_url.rstrip('/')}/v3/admission",
+            "turnV3": f"{self.config.public_base_url.rstrip('/')}/v3/turn",
         }
         if self.config.state_sse_enabled:
             protocols.append("particle-state-channel/1")
@@ -151,9 +161,28 @@ class NodeTrust:
         if self.config.v3_atlas_enabled:
             protocols.append("particle-atlas/3")
             endpoints["atlasV3"] = f"{self.config.public_base_url.rstrip('/')}/v3/atlas"
+        game_capability = {}
+        if self.config.game_service_enabled:
+            issuer = self.config.game_issuer_node_id or self.config.node_id
+            pin = self.key_id if issuer == self.config.node_id else next(
+                (node["serverKeyPin"] for node in json.loads(self.config.trusted_nodes_json) if node.get("nodeId") == issuer), None)
+            if not isinstance(pin, str) or len(pin) != 64:
+                raise ValueError("game issuer must be an explicitly pinned node")
+            game_capability = {"gameSessionVersion": 1, "gameSessionEndpoint": "/v3/games",
+                               "gameIssuerNodeId": issuer, "gameIssuerKeyPin": pin.lower(),
+                               "gameMembershipEpoch": self.config.node_mesh_membership_epoch}
+        relay_authority = None
+        if self.config.state_sse_enabled and self.config.node_mesh_enabled and self.config.state_sse_relay_authority_node_id:
+            issuer = self.config.state_sse_relay_authority_node_id
+            pin = self.key_id if issuer == self.config.node_id else next(
+                (node.get("serverKeyPin") for node in json.loads(self.config.trusted_nodes_json) if node.get("nodeId") == issuer), None)
+            if not isinstance(pin, str) or len(pin) != 64:
+                raise ValueError("State Channel relay authority must be an explicitly pinned node")
+            relay_authority = {"nodeId": issuer, "keyId": pin.lower(), "membershipEpoch": self.config.node_mesh_membership_epoch}
         payload = {
             "format": "particle-node-manifest/3",
             "nodeId": self.config.node_id,
+            "nodeInstanceId": self.instance_id,
             "networkRootId": self.config.network_root_id,
             "networkRootVersion": self.config.network_root_version,
             "networkRootRollbackVersion": self.config.network_root_rollback_version,
@@ -161,6 +190,9 @@ class NodeTrust:
             "endpoints": endpoints,
             "capabilities": {
                 "opaqueRendezvous": True,
+                **game_capability,
+                "discoveryResponseCorrelationVersion": 1 if self.config.advertise_v3 else 0,
+                **({"discoveryExactLocalSessionVersion": 1} if self.config.advertise_v3 else {}),
                 "boundedAtlas": self.config.v3_atlas_enabled,
                 "atlasMeshPropagation": self.config.v3_atlas_mesh_enabled and self.config.node_mesh_enabled,
                 "stateless": True,
@@ -168,6 +200,13 @@ class NodeTrust:
                 "fallbackProtocols": ["particle-session/2", "particle-session/1"],
                 "downgradePolicy": "fail-closed-after-v3-advertisement",
                 "stateChannelsSse": self.config.state_sse_enabled,
+                "stateChannelMessageVersions": [2, 1] if self.config.state_sse_enabled else [],
+                "stateChannelResumeVersion": 1 if self.config.state_sse_enabled else 0,
+                "stateChannelFederationVersion": 1 if relay_authority else 0,
+                "stateChannelOwnerActivationVersion": 1 if relay_authority else 0,
+                "stateChannelPublicationBatchVersion": 1 if relay_authority else 0,
+                "stateChannelRelayAuthority": relay_authority,
+                "v3NodeFederation": bool(self.config.node_mesh_enabled and self.config.advertise_v3),
             },
             "limits": {
                 "maxFrameBytes": self.config.max_frame_bytes,

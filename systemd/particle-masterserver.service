@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 
 [Unit]
-Description=Particle Masterserver (discovery/signaling relay)
+Description=Particle Masterserver (discovery/signaling relay and opt-in settlement ledger)
 After=network.target
 StartLimitIntervalSec=60
 
@@ -11,10 +11,14 @@ StartLimitIntervalSec=60
 Type=simple
 User=particle
 Group=particle
+SupplementaryGroups=systemd-journal
 WorkingDirectory=/opt/particle-masterserver
 Environment=PYTHONUNBUFFERED=1
 EnvironmentFile=-/etc/particle-masterserver.env
-ExecStart=/opt/particle-masterserver/.venv/bin/python -m uvicorn app.main:app \
+ExecStart=/opt/particle-masterserver/.venv/bin/python -B /opt/particle-masterserver/deployment/realm-network-v3/storage_guard.py \
+    --policy /etc/particle-masterserver/storage-policy.json \
+    --planned-bytes 1700000000 --log-name runtime \
+    -- /opt/particle-masterserver/.venv/bin/python -B -m uvicorn app.main:app \
     --app-dir /opt/particle-masterserver \
     --host 127.0.0.1 \
     --port 8080 \
@@ -44,15 +48,24 @@ TasksMax=256
 LimitNOFILE=1024
 StandardOutput=journal
 StandardError=journal
+LogNamespace=particle-masterserver
 LogRateLimitIntervalSec=30s
 LogRateLimitBurst=1000
 
-# Hardening (safe defaults for a small, no-DB, no-file-write network service)
+# Hardening (safe defaults for a small network service). The relay writes no
+# file. The settlement ledger stays in the state directory. The supervisor
+# additionally owns bounded logs and the registered temporary/cache directory.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=
+StateDirectory=particle-masterserver
+StateDirectoryMode=0700
+LogsDirectory=particle-masterserver
+LogsDirectoryMode=0750
+CacheDirectory=particle-masterserver
+CacheDirectoryMode=0700
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

@@ -44,6 +44,8 @@ class RateLimiterRegistry:
     DEFAULTS = {
         "MESSAGE": (128.0, 64.0),
         "ATTACH_ROUTE": (4.0, 4.0 / 60.0),
+        # A previously paid, recently detached route on the same proven socket.
+        "V3_ROUTE_REENTRY": (2.0, 2.0 / 60.0),
         "SIGNAL": (40.0, 20.0),
         "SIGNAL_V2": (40.0, 20.0),
         "RENDEZVOUS_V3": (40.0, 20.0),

@@ -7,8 +7,10 @@ Masterserver/app/config.py — runtime configuration, all overridable via
 environment variables so a self-hoster never has to edit source (network
 plan §43: "self-hostable interface for others").
 
-No secrets live here. No database connection strings either — this server
-is intentionally in-memory only (network plan §6/§43 no-logging policy).
+No secrets live here. The relay is intentionally in-memory only (network plan
+§6/§43 no-logging policy). The one durable store is the opt-in settlement
+ledger: a SQLite file that the settlement config file names, enabled only when
+PARTICLE_SETTLEMENT_CONFIG_FILE is set.
 """
 
 import os
@@ -129,11 +131,23 @@ class Config:
     state_sse_messages_per_channel: int = _env_int("PARTICLE_STATE_SSE_MESSAGES_PER_CHANNEL", 2048)
     state_sse_max_message_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_MESSAGE_BYTES", 262144)
     state_sse_max_connections: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS", 4096)
+    state_sse_max_retained_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_RETAINED_BYTES", 33554432)
+    state_sse_max_snapshot_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_SNAPSHOT_BYTES", 1048576)
+    state_sse_replay_batch_bytes: int = _env_int("PARTICLE_STATE_SSE_REPLAY_BATCH_BYTES", 262144)
+    state_sse_replay_batch_messages: int = _env_int("PARTICLE_STATE_SSE_REPLAY_BATCH_MESSAGES", 32)
+    state_sse_authority_issuers_json: str = os.environ.get("PARTICLE_STATE_SSE_AUTHORITY_ISSUERS_JSON", "{}")
+    state_sse_relay_authority_node_id: str = os.environ.get("PARTICLE_STATE_SSE_RELAY_AUTHORITY_NODE_ID", "")
+    state_sse_relay_lease_seconds: int = _env_int("PARTICLE_STATE_SSE_RELAY_LEASE_SECONDS", 30)
+    state_sse_relay_clock_skew_seconds: int = _env_int("PARTICLE_STATE_SSE_RELAY_CLOCK_SKEW_SECONDS", 2)
     state_sse_heartbeat_seconds: float = _env_float("PARTICLE_STATE_SSE_HEARTBEAT_SECONDS", 10.0)
     state_sse_channel_idle_seconds: float = _env_float("PARTICLE_STATE_SSE_CHANNEL_IDLE_SECONDS", 600.0)
     state_sse_rate_burst: int = _env_int("PARTICLE_STATE_SSE_RATE_BURST", 64)
     state_sse_rate_per_second: float = _env_float("PARTICLE_STATE_SSE_RATE_PER_SECOND", 16.0)
     network_root_id: str = os.environ.get("PARTICLE_NETWORK_ROOT_ID", "particle-network-root-v1")
+    game_service_enabled: bool = _env_bool("PARTICLE_GAME_SERVICE_ENABLED", False)
+    game_issuer_node_id: str = os.environ.get("PARTICLE_GAME_ISSUER_NODE_ID", "")
+    game_builtin_ids: tuple[str, ...] = tuple(filter(None, os.environ.get("PARTICLE_GAME_BUILTIN_IDS", "os.golf").split(",")))
+    game_operator_keys_json: str = os.environ.get("PARTICLE_GAME_OPERATOR_KEYS_JSON", "[]")
     network_root_version: int = _env_int("PARTICLE_NETWORK_ROOT_VERSION", 1)
     network_root_rollback_version: int = _env_int("PARTICLE_NETWORK_ROOT_ROLLBACK_VERSION", 0)
     signing_key_pem: str = os.environ.get("PARTICLE_SIGNING_KEY_PEM", "")
@@ -151,6 +165,7 @@ class Config:
     # configured provider credentials may remain present for rollback but are
     # never used by the runtime.
     turn_disabled: bool = _env_bool("PARTICLE_TURN_DISABLED", False)
+    turn_provider: str = os.environ.get("PARTICLE_TURN_PROVIDER", "auto")
     turn_servers_json: str = os.environ.get("PARTICLE_TURN_SERVERS_JSON", "[]")
     turn_urls_json: str = os.environ.get("PARTICLE_TURN_URLS_JSON", "[]")
     turn_shared_secret: str = os.environ.get("PARTICLE_TURN_SHARED_SECRET", "")
@@ -207,6 +222,19 @@ class Config:
     readiness_rss_bytes: int = _env_int("PARTICLE_READINESS_RSS_BYTES", 600 * 1024 * 1024)
     readiness_require_turn: bool = _env_bool("PARTICLE_READINESS_REQUIRE_TURN", False)
 
+    # The settlement ledger (Masterserver/settlement) runs in this process only when this file names it: a
+    # JSON object in the settlement section's format ({"enabled": true, "networkId", "databasePath", ...},
+    # relative paths resolving against the file's folder). Its P-256 service key stays outside the archive.
+    settlement_config_file: str = os.environ.get("PARTICLE_SETTLEMENT_CONFIG_FILE", "")
+    quorum_config_file: str = os.environ.get("PARTICLE_QUORUM_CONFIG_FILE", "")
+    registry_config_file: str = os.environ.get("PARTICLE_NETWORK_REGISTRY_CONFIG_FILE", "")
+    settlement_key_file: str = os.environ.get("PARTICLE_SETTLEMENT_KEY_FILE", "")
+    settlement_rate_burst: int = _env_int("PARTICLE_SETTLEMENT_RATE_BURST", 120)
+    settlement_rate_per_second: float = _env_float("PARTICLE_SETTLEMENT_RATE_PER_SECOND", 10.0)
+    settlement_global_burst: int = _env_int("PARTICLE_SETTLEMENT_GLOBAL_BURST", 512)
+    settlement_global_per_second: float = _env_float("PARTICLE_SETTLEMENT_GLOBAL_PER_SECOND", 64.0)
+    settlement_persistent_writer: bool = _env_bool("PARTICLE_SETTLEMENT_PERSISTENT_WRITER", False)
+
     def __post_init__(self) -> None:
         bounded = {
             "max_frame_bytes": (1024, 1024 * 1024),
@@ -224,6 +252,8 @@ class Config:
             "admission_global_burst": (1, 100_000),
             "turn_rate_burst": (1, 100_000),
             "turn_global_burst": (1, 100_000),
+            "settlement_rate_burst": (1, 100_000),
+            "settlement_global_burst": (1, 100_000),
             "signal_global_burst": (1, 100_000),
             "message_global_burst": (1, 1_000_000),
             "outbound_queue_frames": (1, 1024),
@@ -267,11 +297,16 @@ class Config:
             "state_sse_heartbeat_seconds", "state_sse_channel_idle_seconds",
             "state_sse_rate_per_second",
             "cloudflare_turn_timeout_seconds",
+            "settlement_rate_per_second", "settlement_global_per_second",
         )
         for name in positive:
             value = getattr(self, name)
             if not 0 < value <= 86_400:
                 raise ValueError(f"{name} must be finite and in 0..86400")
+        if self.quorum_config_file and self.settlement_config_file:
+            raise ValueError("Choose one authoritative service or quorum gateway configuration")
+        if self.settlement_config_file and not self.settlement_key_file:
+            raise ValueError("PARTICLE_SETTLEMENT_KEY_FILE is required with PARTICLE_SETTLEMENT_CONFIG_FILE")
         for name in ("node_mesh_suspicion_seconds", "node_mesh_max_clock_skew_seconds"):
             value = getattr(self, name)
             if not 0 <= value <= 86_400:
@@ -288,13 +323,18 @@ class Config:
             raise ValueError("signing key activation cannot be after expiry")
         if not isinstance(self.turn_disabled, bool):
             raise ValueError("turn_disabled must be a boolean")
+        if self.turn_provider not in {"auto", "coturn", "cloudflare", "direct"}:
+            raise ValueError("turn_provider must be auto, coturn, cloudflare, or direct")
         cloudflare_key_configured = bool(self.cloudflare_turn_key_id)
         cloudflare_token_configured = bool(self.cloudflare_turn_api_token)
-        if cloudflare_key_configured != cloudflare_token_configured:
+        cloudflare_selected = not self.turn_disabled and self.turn_provider in {"auto", "cloudflare"}
+        if cloudflare_selected and cloudflare_key_configured != cloudflare_token_configured:
             raise ValueError(
                 "Cloudflare TURN key ID and API token must be configured together"
             )
-        if cloudflare_key_configured:
+        if cloudflare_selected and self.turn_provider == "cloudflare" and not cloudflare_key_configured:
+            raise ValueError("cloudflare provider requires its key ID and API token")
+        if cloudflare_selected and cloudflare_key_configured:
             if (
                 len(self.cloudflare_turn_key_id) != 32
                 or any(
@@ -321,6 +361,19 @@ class Config:
             raise ValueError("v3_atlas_mesh_enabled requires node_mesh_enabled")
         if not isinstance(self.state_sse_enabled, bool):
             raise ValueError("state_sse_enabled must be a boolean")
+        for name in ("state_sse_max_retained_bytes", "state_sse_max_snapshot_bytes",
+                     "state_sse_replay_batch_bytes", "state_sse_replay_batch_messages"):
+            value = getattr(self, name)
+            if type(value) is not int or value < 1:
+                raise ValueError(f"{name} must be a positive integer")
+        if self.state_sse_max_snapshot_bytes > self.state_sse_max_retained_bytes:
+            raise ValueError("state_sse_max_snapshot_bytes must fit retained memory budget")
+        if (type(self.state_sse_relay_clock_skew_seconds) is not int or self.state_sse_relay_clock_skew_seconds < 1
+                or type(self.state_sse_relay_lease_seconds) is not int
+                or not 4 * self.state_sse_relay_clock_skew_seconds < self.state_sse_relay_lease_seconds <= 120):
+            raise ValueError("relay lease must exceed four clock-skew margins and be at most 120 seconds")
+        if self.state_sse_relay_authority_node_id and not self.node_mesh_enabled:
+            raise ValueError("federated SSE requires the authenticated node mesh")
         if self.state_sse_lease_ttl_seconds > self.route_lease_seconds:
             raise ValueError("state_sse_lease_ttl_seconds cannot exceed route_lease_seconds")
         if not self.public_state_sse_url.startswith(("http://", "https://")):
@@ -336,6 +389,8 @@ class Config:
             raise ValueError("node_id must contain 1..128 UTF-8 bytes")
         if not 1 <= len(self.network_root_id.encode("utf-8")) <= 128:
             raise ValueError("network_root_id must contain 1..128 UTF-8 bytes")
+        if self.game_service_enabled and (not self.advertise_v3 or (self.node_mesh_enabled and not self.game_issuer_node_id)):
+            raise ValueError("games require V3 and federated games require an explicit shared game issuer")
 
 
 config = Config()
