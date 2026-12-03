@@ -45,8 +45,12 @@ settlement. This profile does not implement automatic mixed-version upgrades.
 `cometBinary`, and mandatory lowercase-hex `cometBinarySha256`. Verify the official
 release archive checksums before extraction, then pin the approved executable's
 SHA-256. The launcher streams and checks that hash before invoking even `version`;
-reporting the right version alone is insufficient. `approvedValidators` contains
-`publicKeyBase64` and integer `power`.
+reporting the right version alone is insufficient. Production launch is Linux-only:
+the launcher rejects symlink components and group/world-writable binary paths,
+copies the approved bytes into a sealed executable memory file, and uses that same
+descriptor for both `version` and `start`. Root or the service account may own the
+binary and its directories; the service account must be allowed to execute it.
+`approvedValidators` contains `publicKeyBase64` and integer `power`.
 The settlement section uses the existing explicit financial policy fields, with
 an absolute database path. It contains no service signing key. The in-memory
 compatibility key required by legacy construction never signs quorum records.
