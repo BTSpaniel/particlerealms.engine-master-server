@@ -28,7 +28,7 @@ from .metrics import Metrics
 from .session_crypto import verify_signature
 from .state_channel_relay_leases import RelayLeaseError
 from .strict_json import StrictJsonError, loads_strict
-from .trust import NodeTrust
+from .trust import NodeTrust, state_channel_client_matches
 from .v2 import AdmissionLimiter, _bounded_json_request
 
 
@@ -622,6 +622,7 @@ def create_state_channel_router(
             "baseUrl": config.public_state_sse_url.rstrip("/"),
             "role": role,
             "channelId": channel_id,
+            "clientId": lease["payload"]["clientId"],
             "expiresAt": min(lease["payload"]["expiresAt"], (owner["grant"]["payload"]["expiresAt"] // 1000)
                              - config.state_sse_relay_clock_skew_seconds) if owner else lease["payload"]["expiresAt"],
             "messageVersions": list(STATE_CHANNEL_MESSAGE_VERSIONS),
@@ -639,6 +640,8 @@ def create_state_channel_router(
         lease, claims = claims_for(token, channel_id)
         role = claims["role"]
         route_tag = claims["routeTag"]
+        if not state_channel_client_matches(claims, clientId):
+            raise HTTPException(status_code=403, detail="State Channel event client does not match its lease")
         if resumeVersion not in {0, 1} or (generation is not None and not GENERATION_ID.fullmatch(generation)):
             raise HTTPException(status_code=400, detail="State Channel resume parameters are invalid")
         last_event = request.headers.get("last-event-id")
@@ -744,9 +747,11 @@ def create_state_channel_router(
             sender = request.headers.get("x-particle-state-client", "")
             if not 1 <= len(sender.encode("utf-8")) <= MAX_CLIENT_ID_BYTES:
                 raise HTTPException(status_code=400, detail="State Channel sender is invalid")
+            if not state_channel_client_matches(claims, sender):
+                raise HTTPException(status_code=403, detail="State Channel sender does not match its lease")
             federated = federation is not None and federation.enabled
             if expected_role == "client":
-                if message.get("clientId") != sender:
+                if not state_channel_client_matches(claims, message.get("clientId")):
                     raise HTTPException(status_code=403, detail="State Channel intent sender does not match its lease")
                 if not federated and not await broker.has_authority(claims["routeTag"], channel_id):
                     raise HTTPException(status_code=409, detail="State Channel has no connected authority")
@@ -787,7 +792,7 @@ def create_state_channel_router(
                 require_enabled()
                 if not CHANNEL_ID.fullmatch(channel_id):
                     raise HTTPException(status_code=400, detail="State Channel id is invalid")
-                lease, _ = claims_for(bearer(request), channel_id, "authority")
+                lease, claims = claims_for(bearer(request), channel_id, "authority")
                 if federation is None or not federation.enabled:
                     raise HTTPException(status_code=404, detail="State Channel publication batching is unavailable")
                 owner = owner_for(request)
@@ -805,6 +810,8 @@ def create_state_channel_router(
                 sender = request.headers.get("x-particle-state-client", "")
                 if not 1 <= len(sender.encode("utf-8")) <= MAX_CLIENT_ID_BYTES:
                     raise HTTPException(status_code=400, detail="State Channel sender is invalid")
+                if not state_channel_client_matches(claims, sender):
+                    raise HTTPException(status_code=403, detail="State Channel sender does not match its lease")
                 # Charge every contained publication, preserving the single-message
                 # admission rate. A refusal may consume rate tokens, never channel state.
                 if not publish_limiter.allow(client_key(request), cost=len(envelope["messages"])):

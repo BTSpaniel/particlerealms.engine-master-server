@@ -4,6 +4,7 @@
 
 """Authenticated, route-bound State Channel SSE service invariants."""
 
+import hashlib
 import time
 
 from cryptography.hazmat.primitives import hashes, serialization
@@ -122,6 +123,7 @@ def test_state_channel_lease_requires_proven_live_route_and_rejects_replay():
             assert issued.status_code == 200, issued.text
             payload = issued.json()
             assert payload["channelId"] == "realm/ui" and payload["role"] == "client"
+            assert payload["clientId"] == "client:" + hashlib.sha256(public_raw).hexdigest()
             assert payload["messageVersions"] == [2, 1]
             assert payload["resumeVersion"] == 1
             replay = _lease(
@@ -129,6 +131,51 @@ def test_state_channel_lease_requires_proven_live_route_and_rejects_replay():
                 "state-lease-route-bound",
             )
             assert replay.status_code == 409
+
+
+def test_state_channel_lease_identity_rejects_cross_client_streams_and_intents():
+    app = create_app(Config())
+    private_key, public_raw = _identity()
+    route_tag = "c" * 64
+    channel_id = "realm/ui"
+    with TestClient(app) as client, client.websocket_connect("/v3/ws") as websocket:
+        _prove_and_attach(client, app, websocket, private_key, public_raw, route_tag)
+        grant = _admit(client, app, public_raw, ["state-channel-sse"])
+        lease = _lease(
+            client, app, private_key, public_raw, grant, route_tag, channel_id, "client",
+            "state-client-identity-lease",
+        ).json()
+        victim_id = "victim-client"
+        stream = client.get(
+            f"/_api/state-channels/v1/{channel_id}/events",
+            params={"token": lease["token"], "clientId": victim_id},
+        )
+        assert stream.status_code == 403
+        intent = {
+            "version": 1, "kind": "intent", "channelId": channel_id,
+            "id": "impersonated-intent", "clientId": victim_id, "action": "set",
+            "payload": {"ready": False}, "expectedRevision": None, "authorityEpoch": None,
+            "createdAt": int(time.time() * 1000),
+        }
+        impersonated = client.post(
+            f"/_api/state-channels/v1/{channel_id}/intents",
+            headers={"Authorization": f"Bearer {lease['token']}", "X-Particle-State-Client": victim_id},
+            json=intent,
+        )
+        assert impersonated.status_code == 403
+        mismatched_body = client.post(
+            f"/_api/state-channels/v1/{channel_id}/intents",
+            headers={"Authorization": f"Bearer {lease['token']}", "X-Particle-State-Client": lease["clientId"]},
+            json=intent,
+        )
+        assert mismatched_body.status_code == 403
+        intent["clientId"] = lease["clientId"]
+        legitimate = client.post(
+            f"/_api/state-channels/v1/{channel_id}/intents",
+            headers={"Authorization": f"Bearer {lease['token']}", "X-Particle-State-Client": lease["clientId"]},
+            json=intent,
+        )
+        assert legitimate.status_code == 409  # Identity passed; no authority stream is connected.
 
 
 def test_state_channel_roles_publish_snapshot_and_fail_closed_without_authority():
@@ -147,6 +194,7 @@ def test_state_channel_roles_publish_snapshot_and_fail_closed_without_authority(
             client, app, private_key, public_raw, grant, route_tag, channel_id, "client",
             "state-client-lease-value",
         ).json()
+        assert authority["clientId"] != client_lease["clientId"]
         projection = {
             "version": 1, "kind": "projection", "channelId": channel_id,
             "id": "projection-1", "projectionKind": "snapshot", "data": {"ready": True},
@@ -155,7 +203,7 @@ def test_state_channel_roles_publish_snapshot_and_fail_closed_without_authority(
         }
         published = client.post(
             f"/_api/state-channels/v1/{channel_id}/messages",
-            headers={"Authorization": f"Bearer {authority['token']}", "X-Particle-State-Client": "host"},
+            headers={"Authorization": f"Bearer {authority['token']}", "X-Particle-State-Client": authority["clientId"]},
             json=projection,
         )
         assert published.status_code == 202, published.text
@@ -166,19 +214,19 @@ def test_state_channel_roles_publish_snapshot_and_fail_closed_without_authority(
         assert snapshot.status_code == 200 and snapshot.json()["message"]["data"] == {"ready": True}
         wrong_role = client.post(
             f"/_api/state-channels/v1/{channel_id}/messages",
-            headers={"Authorization": f"Bearer {client_lease['token']}", "X-Particle-State-Client": "client-a"},
+            headers={"Authorization": f"Bearer {client_lease['token']}", "X-Particle-State-Client": client_lease["clientId"]},
             json=projection,
         )
         assert wrong_role.status_code == 401
         intent = {
             "version": 1, "kind": "intent", "channelId": channel_id,
-            "id": "intent-1", "clientId": "client-a", "action": "set", "payload": {"ready": False},
+            "id": "intent-1", "clientId": client_lease["clientId"], "action": "set", "payload": {"ready": False},
             "expectedRevision": None, "authorityEpoch": None,
             "createdAt": int(time.time() * 1000),
         }
         no_authority = client.post(
             f"/_api/state-channels/v1/{channel_id}/intents",
-            headers={"Authorization": f"Bearer {client_lease['token']}", "X-Particle-State-Client": "client-a"},
+            headers={"Authorization": f"Bearer {client_lease['token']}", "X-Particle-State-Client": client_lease["clientId"]},
             json=intent,
         )
         assert no_authority.status_code == 409
@@ -222,7 +270,7 @@ def test_independent_routes_with_identical_channel_ids_cannot_share_snapshots():
     identity_a, key_a = _identity()
     identity_b, key_b = _identity()
     with TestClient(app) as client, client.websocket_connect("/v3/ws") as socket_a, client.websocket_connect("/v3/ws") as socket_b:
-        tokens = []
+        leases = []
         for index, (private, public, socket, route) in enumerate((
             (identity_a, key_a, socket_a, "a" * 64),
             (identity_b, key_b, socket_b, "b" * 64),
@@ -231,10 +279,10 @@ def test_independent_routes_with_identical_channel_ids_cannot_share_snapshots():
             grant = _admit(client, app, public, ["state-channel-sse"])
             response = _lease(client, app, private, public, grant, route, channel, "authority", f"isolated-channel-lease-{index}")
             assert response.status_code == 200
-            tokens.append(response.json()["token"])
+            leases.append(response.json())
         endpoint = f"/_api/state-channels/v1/{channel}"
-        headers_a = {"Authorization": f"Bearer {tokens[0]}", "X-Particle-State-Client": "authority-a"}
-        headers_b = {"Authorization": f"Bearer {tokens[1]}", "X-Particle-State-Client": "authority-b"}
+        headers_a = {"Authorization": f"Bearer {leases[0]['token']}", "X-Particle-State-Client": leases[0]["clientId"]}
+        headers_b = {"Authorization": f"Bearer {leases[1]['token']}", "X-Particle-State-Client": leases[1]["clientId"]}
         projection = {
             "version": 1, "kind": "projection", "channelId": channel, "id": "private-projection",
             "projectionKind": "snapshot", "data": {"private": "route-a"}, "revision": 1,

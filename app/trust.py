@@ -22,6 +22,25 @@ from .session_crypto import verify_signature
 from .verified_signature_cache import VerifiedSignatureCache
 
 
+STATE_CHANNEL_LEASE_FORMAT = "particle-state-channel-lease/2"
+
+
+def state_channel_client_id(key_hash: object, role: object) -> str | None:
+    if not isinstance(key_hash, str) or len(key_hash) != 64 or role not in {"authority", "client"}:
+        return None
+    return f"{role}:{key_hash}"
+
+
+def state_channel_client_matches(claims: dict, client_id: object) -> bool:
+    """Match request identity to the key-derived identity in a signed lease."""
+    claimed = claims.get("clientId")
+    return (
+        isinstance(claimed, str)
+        and isinstance(client_id, str)
+        and hmac.compare_digest(claimed.encode("utf-8"), client_id.encode("utf-8"))
+    )
+
+
 def _raw_signature(private_key, payload: bytes) -> bytes:
     der = private_key.sign(payload, ec.ECDSA(hashes.SHA256()))
     r, s = ec_utils.decode_dss_signature(der)
@@ -339,10 +358,12 @@ class NodeTrust:
         now: int | None = None,
     ) -> dict:
         issued_at = int(time.time() if now is None else now)
+        key_hash = hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest()
         claims = {
-            "format": "particle-state-channel-lease/1",
+            "format": STATE_CHANNEL_LEASE_FORMAT,
             "issuer": self.config.node_id,
-            "keyHash": hashlib.sha256(bytes.fromhex(public_key_hex)).hexdigest(),
+            "keyHash": key_hash,
+            "clientId": state_channel_client_id(key_hash, role),
             "routeTag": route_tag,
             "channelId": channel_id,
             "role": role,
@@ -364,15 +385,16 @@ class NodeTrust:
             return False
         claims = lease["payload"]
         if set(claims) != {
-            "format", "issuer", "keyHash", "routeTag", "channelId", "role", "issuedAt", "expiresAt",
+            "format", "issuer", "keyHash", "clientId", "routeTag", "channelId", "role", "issuedAt", "expiresAt",
         }:
             return False
         current = int(time.time() if now is None else now)
         role = claims.get("role")
         return (
-            claims.get("format") == "particle-state-channel-lease/1"
+            claims.get("format") == STATE_CHANNEL_LEASE_FORMAT
             and claims.get("issuer") == self.config.node_id
             and isinstance(claims.get("keyHash"), str) and len(claims["keyHash"]) == 64
+            and state_channel_client_matches(claims, state_channel_client_id(claims["keyHash"], role))
             and isinstance(claims.get("routeTag"), str) and len(claims["routeTag"]) == 64
             and isinstance(claims.get("channelId"), str) and 1 <= len(claims["channelId"]) <= 128
             and role in {"authority", "client"}

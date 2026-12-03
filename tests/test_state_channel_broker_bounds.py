@@ -130,6 +130,23 @@ def test_replay_batches_preserve_order_and_do_not_share_mutable_state():
     asyncio.run(check())
 
 
+def test_receipts_remain_targeted_to_the_bound_client_identity():
+    async def check():
+        service = broker()
+        for sequence, client_id in enumerate(("client-a", "client-b"), 1):
+            await service.publish(ROUTE, CHANNEL, {
+                "version": 1, "kind": "receipt", "channelId": CHANNEL,
+                "id": f"receipt-{sequence}", "intentId": f"intent-{sequence}",
+                "clientId": client_id, "status": "accepted", "reason": None,
+                "revision": sequence, "sequence": sequence, "authorityEpoch": 1, "createdAt": 1,
+            }, "authority")
+        client_a = await service.wait_after(ROUTE, CHANNEL, 0, "client", "client-a")
+        client_b = await service.wait_after(ROUTE, CHANNEL, 0, "client", "client-b")
+        assert [record["message"]["clientId"] for record in client_a["records"]] == ["client-a"]
+        assert [record["message"]["clientId"] for record in client_b["records"]] == ["client-b"]
+    asyncio.run(check())
+
+
 def test_restart_ahead_cursor_and_replay_gap_report_explicit_resets():
     async def check():
         original = broker()
