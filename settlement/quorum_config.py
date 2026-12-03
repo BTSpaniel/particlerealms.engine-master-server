@@ -2,10 +2,12 @@
 # SPDX-License-Identifier: LicenseRef-ParticleRealms-Alpha
 """Explicit gateway and node deployment configuration; never invents trust pins."""
 import base64
+import errno
 import hashlib
 import os
 import re
 import stat
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -13,7 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519
 
 from .config import SettlementConfig
-from .contracts import digest_id, exact, identifier, integer, parse_json, require
+from .contracts import SettlementError, digest_id, exact, identifier, integer, parse_json, require
 from .quorum_executor import QuorumExecutor
 
 
@@ -154,20 +156,120 @@ class QuorumNodeConfig:
     comet_binary_sha256: str
 
 
+def _trusted_comet_directory(info):
+    mode = stat.S_IMODE(info.st_mode)
+    return (stat.S_ISDIR(info.st_mode) and info.st_uid in (0, os.geteuid())
+            and (mode & 0o022 == 0 or info.st_uid == 0 and mode & stat.S_ISVTX != 0))
+
+
+def _comet_executable_by_service(info):
+    mode, effective_uid = stat.S_IMODE(info.st_mode), os.geteuid()
+    if effective_uid == 0:
+        return mode & 0o111 != 0
+    if info.st_uid == effective_uid:
+        return mode & stat.S_IXUSR != 0
+    if info.st_gid in {os.getegid(), *os.getgroups()}:
+        return mode & stat.S_IXGRP != 0
+    return mode & stat.S_IXOTH != 0
+
+
+def _open_comet_source(path):
+    require(sys.platform == "linux" and path.is_absolute() and path.name and ".." not in path.parts,
+            "quorum-comet-linux-path-required", 503)
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    directory = None
+    try:
+        directory = os.open(path.anchor, flags | os.O_DIRECTORY)
+        require(_trusted_comet_directory(os.fstat(directory)), "quorum-binary-path-permissions", 503)
+        for component in path.parts[1:-1]:
+            child = os.open(component, flags | os.O_DIRECTORY, dir_fd=directory)
+            os.close(directory)
+            directory = child
+            require(_trusted_comet_directory(os.fstat(directory)), "quorum-binary-path-permissions", 503)
+        return os.open(path.name, flags, dir_fd=directory)
+    except OSError as error:
+        raise SettlementError("quorum-comet-runtime-missing", 503) from error
+    finally:
+        if directory is not None:
+            os.close(directory)
+
+
+def _create_comet_memfd():
+    base_flags = os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    try:
+        return os.memfd_create("particle-comet", base_flags | getattr(os, "MFD_EXEC", 0x0010))
+    except OSError as error:
+        if error.errno != errno.EINVAL:
+            raise
+        # MFD_EXEC was added after memfd itself; older supported Linux kernels
+        # create executable memfds by default.
+        return os.memfd_create("particle-comet", base_flags)
+
+
+def _write_all(descriptor, value):
+    remaining = memoryview(value)
+    while remaining:
+        written = os.write(descriptor, remaining)
+        require(written > 0, "quorum-binary-copy-failed", 503)
+        remaining = remaining[written:]
+
+
+def _comet_source_identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
 def verify_comet_binary(path, expected):
+    """Return a sealed descriptor containing exactly the approved executable bytes."""
     require(type(expected) is str and re.fullmatch(r"[0-9a-f]{64}", expected), "quorum-binary-hash-required", 503)
     path = Path(path)
-    require(path.is_absolute() and path.is_file(), "quorum-comet-runtime-missing", 503)
-    before = path.stat()
-    require(0 < before.st_size <= 536870912, "quorum-binary-size-invalid", 503)
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1048576):
-            digest.update(chunk)
-    after = path.stat()
-    require((before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns) and digest.hexdigest() == expected,
-            "quorum-binary-checksum-mismatch", 503)
-    return path
+    source = sealed = None
+    try:
+        source = _open_comet_source(path)
+        before = os.fstat(source)
+        require(stat.S_ISREG(before.st_mode), "quorum-comet-runtime-missing", 503)
+        require(before.st_uid in (0, os.geteuid()) and stat.S_IMODE(before.st_mode) & 0o022 == 0
+                and _comet_executable_by_service(before), "quorum-binary-permissions", 503)
+        require(0 < before.st_size <= 536870912, "quorum-binary-size-invalid", 503)
+        sealed = _create_comet_memfd()
+        source_digest, copied = hashlib.sha256(), 0
+        while chunk := os.read(source, 1048576):
+            copied += len(chunk)
+            require(copied <= 536870912, "quorum-binary-size-invalid", 503)
+            source_digest.update(chunk)
+            _write_all(sealed, chunk)
+        after = os.fstat(source)
+        require(_comet_source_identity(before) == _comet_source_identity(after) and copied == before.st_size
+                and source_digest.hexdigest() == expected, "quorum-binary-checksum-mismatch", 503)
+
+        import fcntl
+        os.fchmod(sealed, 0o500)
+        seals = fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
+        fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, seals)
+        require(fcntl.fcntl(sealed, fcntl.F_GET_SEALS) & seals == seals, "quorum-binary-seal-failed", 503)
+        readonly = os.open(f"/proc/self/fd/{sealed}", os.O_RDONLY | os.O_CLOEXEC)
+        writable_info, readonly_info = os.fstat(sealed), os.fstat(readonly)
+        if (readonly_info.st_dev, readonly_info.st_ino) != (writable_info.st_dev, writable_info.st_ino):
+            os.close(readonly)
+            require(False, "quorum-binary-copy-failed", 503)
+        os.close(sealed)
+        sealed = readonly
+        os.lseek(sealed, 0, os.SEEK_SET)
+        sealed_digest = hashlib.sha256()
+        while chunk := os.read(sealed, 1048576):
+            sealed_digest.update(chunk)
+        require(os.fstat(sealed).st_size == before.st_size and sealed_digest.hexdigest() == expected,
+                "quorum-binary-copy-failed", 503)
+        os.lseek(sealed, 0, os.SEEK_SET)
+        result, sealed = sealed, None
+        return result
+    except (AttributeError, OSError) as error:
+        raise SettlementError("quorum-binary-immutable-copy-failed", 503) from error
+    finally:
+        if source is not None:
+            os.close(source)
+        if sealed is not None:
+            os.close(sealed)
 
 
 def load_node_config(path):

@@ -6,7 +6,6 @@ import asyncio
 import logging
 import os
 import signal
-import subprocess
 import sys
 import importlib.util
 from pathlib import Path
@@ -50,50 +49,57 @@ async def stop_child(process):
         await process.wait()
 
 
+async def _start_verified_comet(descriptor, *arguments, **options):
+    return await asyncio.create_subprocess_exec(
+        f"/proc/self/fd/{descriptor}", *arguments, pass_fds=(descriptor,), **options)
+
+
 async def run(config, *, abci_only=False):
     require_supervisor(config, abci_only)
-    verify_comet_binary(config.comet_binary, config.comet_binary_sha256)
-    executor = config.executor
-    await executor.open()
-    application = ABCIApplication(executor, config.approved_validators)
-    stopped, child = asyncio.Event(), None
-    loop = asyncio.get_running_loop()
-    for name in (signal.SIGINT, signal.SIGTERM):
-        try:
-            loop.add_signal_handler(name, stopped.set)
-        except (NotImplementedError, RuntimeError):
-            pass
+    comet_descriptor = verify_comet_binary(config.comet_binary, config.comet_binary_sha256)
     try:
-        await application.start(config.abci_port)
-        logger.info("Quorum ABCI listening on loopback port=%s chain=%s", config.abci_port, executor.chain_id)
-        if abci_only:
-            await stopped.wait()
-            return 0
-        require(config.comet_binary.is_file() and config.comet_home.is_dir(), "quorum-comet-runtime-missing", 503)
-        options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-        version = await asyncio.create_subprocess_exec(str(config.comet_binary), "version", stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT, **options)
+        executor = config.executor
+        await executor.open()
+        application = ABCIApplication(executor, config.approved_validators)
+        stopped, child = asyncio.Event(), None
+        loop = asyncio.get_running_loop()
+        for name in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(name, stopped.set)
+            except (NotImplementedError, RuntimeError):
+                pass
         try:
-            output = await asyncio.wait_for(version.stdout.read(1025), 5)
-            require(len(output) <= 1024 and output.decode().strip() == COMET_VERSION, "quorum-comet-version-mismatch", 503)
-            require(await asyncio.wait_for(version.wait(), 5) == 0, "quorum-comet-version-failed", 503)
+            await application.start(config.abci_port)
+            logger.info("Quorum ABCI listening on loopback port=%s chain=%s", config.abci_port, executor.chain_id)
+            if abci_only:
+                await stopped.wait()
+                return 0
+            require(config.comet_home.is_dir(), "quorum-comet-runtime-missing", 503)
+            version = await _start_verified_comet(comet_descriptor, "version", stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT)
+            try:
+                output = await asyncio.wait_for(version.stdout.read(1025), 5)
+                require(len(output) <= 1024 and output.decode().strip() == COMET_VERSION, "quorum-comet-version-mismatch", 503)
+                require(await asyncio.wait_for(version.wait(), 5) == 0, "quorum-comet-version-failed", 503)
+            finally:
+                await stop_child(version)
+            rpc = urlsplit(config.rpc_url)
+            endpoint = f"[{rpc.hostname}]:{rpc.port}" if ":" in rpc.hostname else f"{rpc.hostname}:{rpc.port}"
+            child = await _start_verified_comet(comet_descriptor, "start", "--home", str(config.comet_home),
+                "--proxy_app", f"tcp://127.0.0.1:{config.abci_port}", "--abci", "socket", "--rpc.laddr", "tcp://" + endpoint)
+            waiting = [asyncio.create_task(stopped.wait()), asyncio.create_task(child.wait())]
+            done, pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            return child.returncode or 0 if child.returncode is not None else 0
         finally:
-            await stop_child(version)
-        rpc = urlsplit(config.rpc_url)
-        endpoint = f"[{rpc.hostname}]:{rpc.port}" if ":" in rpc.hostname else f"{rpc.hostname}:{rpc.port}"
-        child = await asyncio.create_subprocess_exec(str(config.comet_binary), "start", "--home", str(config.comet_home),
-            "--proxy_app", f"tcp://127.0.0.1:{config.abci_port}", "--abci", "socket", "--rpc.laddr", "tcp://" + endpoint, **options)
-        waiting = [asyncio.create_task(stopped.wait()), asyncio.create_task(child.wait())]
-        done, pending = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-        for task in pending:
-            task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        return child.returncode or 0 if child.returncode is not None else 0
+            await stop_child(child)
+            await application.close()
+            executor.abort()
+            executor.store.close()
     finally:
-        await stop_child(child)
-        await application.close()
-        executor.abort()
-        executor.store.close()
+        os.close(comet_descriptor)
 
 
 def main():
