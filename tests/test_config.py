@@ -37,6 +37,11 @@ from app.config import V3_ATLAS_ENVELOPE_RESERVE_BYTES, Config, _env_bool, _env_
     {"v3_atlas_max_ttl_seconds": 1},
     {"v3_atlas_rate_burst": 0},
     {"v3_atlas_rate_per_second": math.nan},
+    {"state_sse_max_connections": 0},
+    {"state_sse_max_connections": 64, "state_sse_reserved_connections": 64},
+    {"state_sse_max_connections_per_key": 16, "state_sse_max_connections_per_lease": 17},
+    {"state_sse_max_connections": 256, "state_sse_reserved_connections": 64,
+     "state_sse_max_connections_per_edge": 193},
     {"node_mesh_replica_count": 9},
     {"node_mesh_max_pending_operations": 0},
     {"node_mesh_max_route_descriptors": 127},
@@ -52,6 +57,21 @@ def test_unsafe_resource_and_lifecycle_limits_fail_fast(overrides):
 def test_outbound_byte_budget_must_hold_a_maximum_frame():
     with pytest.raises(ValueError, match="at least one maximum-sized frame"):
         Config(max_frame_bytes=65_536, outbound_queue_bytes=32_768)
+
+
+def test_state_subscriber_defaults_preserve_shared_capacity():
+    config = Config()
+    shared = config.state_sse_max_connections - config.state_sse_reserved_connections
+
+    assert config.state_sse_max_connections == 256
+    assert config.state_sse_reserved_connections == 64
+    assert config.state_sse_max_connections_per_lease <= config.state_sse_max_connections_per_key
+    assert max(
+        config.state_sse_max_connections_per_key,
+        config.state_sse_max_connections_per_lease,
+        config.state_sse_max_connections_per_route,
+        config.state_sse_max_connections_per_edge,
+    ) <= shared
 
 
 @pytest.mark.parametrize("overrides, dependency", [

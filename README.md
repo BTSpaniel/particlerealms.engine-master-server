@@ -243,7 +243,12 @@ keys outside the repository.
 | `PARTICLE_STATE_SSE_MAX_CHANNELS` | 4096 | process-wide ephemeral channel ceiling |
 | `PARTICLE_STATE_SSE_MESSAGES_PER_CHANNEL` | 2048 | bounded replay records retained per live channel |
 | `PARTICLE_STATE_SSE_MAX_MESSAGE_BYTES` | 262144 | maximum intent/projection/receipt HTTP body |
-| `PARTICLE_STATE_SSE_MAX_CONNECTIONS` | 4096 | process-wide SSE subscriber ceiling before proxy limits |
+| `PARTICLE_STATE_SSE_MAX_CONNECTIONS` | 256 | process-wide SSE subscriber ceiling, aligned with the reference edge total |
+| `PARTICLE_STATE_SSE_RESERVED_CONNECTIONS` | 64 | final subscriber slots available only to keys opening their first stream |
+| `PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_KEY` | 16 | concurrent streams across every lease held by one signed key hash |
+| `PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_LEASE` | 8 | concurrent streams authorized by one signed lease payload |
+| `PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_ROUTE` | 128 | concurrent streams sharing one opaque route tag |
+| `PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_EDGE` | 160 | owner-side streams charged to one authenticated federation edge |
 | `PARTICLE_STATE_SSE_HEARTBEAT_SECONDS` | 10 | idle SSE heartbeat interval |
 | `PARTICLE_STATE_SSE_CHANNEL_IDLE_SECONDS` | 600 | cleanup delay after the final subscriber leaves |
 | `PARTICLE_STATE_SSE_RATE_BURST` | 64 | lease/publish application burst budget |
@@ -369,8 +374,9 @@ fallback configuration is separate and unchanged.
 DoS protection is layered. Nginx or the provider edge limits initial HTTP and
 WebSocket upgrade pressure; Uvicorn bounds its accept backlog, concurrent work,
 WebSocket message size and receive queue; the application independently limits
-sessions, proof time, JSON complexity, operations, routes, fanout, admission
-cryptography and outbound queues. The browser daemon also bounds streamed HTTP
+sessions, proof time, JSON complexity, operations, routes, fanout, State Channel
+subscribers by lease, key, route and federated edge, admission cryptography and
+outbound queues. The browser daemon also bounds streamed HTTP
 responses, inbound crypto work, routes, pending directed messages, local signal
 rate and `WebSocket.bufferedAmount`. A pinned server that sends binary,
 oversized, malformed, or queue-flooding input fails closed.

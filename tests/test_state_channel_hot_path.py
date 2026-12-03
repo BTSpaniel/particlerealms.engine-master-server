@@ -10,7 +10,7 @@ import json
 import pytest
 
 from app import state_channels as channels
-from tests.test_state_channel_broker_bounds import CHANNEL, ROUTE, broker, projection
+from tests.test_state_channel_broker_bounds import CHANNEL, ROUTE, broker, projection, subscriber
 
 
 class CountedDeque(deque):
@@ -224,20 +224,22 @@ def test_cache_field_allocation_fencing_and_pruning_are_fully_charged():
         assert "snapshotWireBytes" in base
         assert base["retainedBytes"] == channels._retained_size(base) + channels._retained_size((ROUTE, CHANNEL))
         service.config.state_sse_max_retained_bytes = base["retainedBytes"] - 1
-        assert not await service.enter(ROUTE, CHANNEL, "client")
+        client = subscriber()
+        assert not await service.enter(client)
         assert service.retained_bytes == 0 and service.channels == {}
         service.config.state_sse_max_retained_bytes = 33554432
         await service.publish(ROUTE, CHANNEL, projection(), "authority")
-        await service.enter(ROUTE, CHANNEL, "authority")
-        await service.enter(ROUTE, CHANNEL, "client")
+        authority = subscriber(role="authority", lease="lease-authority")
+        await service.enter(authority)
+        await service.enter(client)
         await service.fence(ROUTE, CHANNEL, 1)
         state = service.channels[(ROUTE, CHANNEL)]
         assert state["authorities"] == 1 and state["clients"] == 1
         assert state["snapshot"] is None and state["snapshotWireBytes"] == 0
         assert state["retainedBytes"] == channels._retained_size(state) + channels._retained_size((ROUTE, CHANNEL))
         assert_accounting(service)
-        await service.leave(ROUTE, CHANNEL, "authority")
-        await service.leave(ROUTE, CHANNEL, "client")
+        await service.leave(authority)
+        await service.leave(client)
         state["lastActivity"] -= 10
         assert await service.prune() == 1 and service.retained_bytes == 0
         assert_accounting(service)

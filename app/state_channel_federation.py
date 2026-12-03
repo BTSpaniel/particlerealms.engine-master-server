@@ -13,6 +13,7 @@ import uuid
 from .canonical import canonical_json_bytes
 from .state_channel_authority import AuthorityProofError, verify_publication
 from .state_channel_relay_leases import RelayLeaseAuthority, RelayLeaseError, require, verify_owner_grant
+from .state_channels import StateChannelSubscriber
 from .strict_json import StrictJsonError, loads_strict
 
 
@@ -162,7 +163,7 @@ class StateChannelFederation:
     async def _close(self, stream_id):
         stream = self.streams.pop(stream_id, None)
         if stream:
-            await self.broker.leave(stream["routeTag"], stream["channelId"], stream["role"])
+            await self.broker.leave(stream["subscriber"])
 
     def _refresh_prune_deadlines(self):
         wall_expiry, monotonic_expiry = float("inf"), float("inf")
@@ -238,14 +239,15 @@ class StateChannelFederation:
         if operation == "stream.open":
             client = body.get("clientId")
             require(isinstance(client, str) and 1 <= len(client.encode("utf-8")) <= 128, "state-stream-client-invalid", 400)
-            require(await self.broker.enter(route, channel, role), "state-stream-capacity", 503)
+            subscriber = StateChannelSubscriber.from_lease(body["lease"], edge_id=node_id)
+            require(await self.broker.enter(subscriber), "state-stream-capacity", 503)
             deadline = self._activation(body["ownerGrant"])
             if deadline is None:
-                await self.broker.leave(route, channel, role)
+                await self.broker.leave(subscriber)
                 raise RelayLeaseError("relay-owner-activation-expired", 503)
             stream_id = uuid.uuid4().hex
             self.streams[stream_id] = {**claims, "edge": node_id, "clientId": client,
-                "ownerDeadline": deadline,
+                "ownerDeadline": deadline, "subscriber": subscriber,
                 "transportEpoch": grant["transportEpoch"], "expiresAt": min(claims["expiresAt"] * 1000,
                     grant["expiresAt"] - self.config.state_sse_relay_clock_skew_seconds * 1000)}
             # Conservative lower bounds: removal or renewal may leave an early
