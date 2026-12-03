@@ -77,6 +77,13 @@ pass "required OS commands are present"
 
 BUNDLE_ROOT="$(readlink -f -- "$BUNDLE_ROOT")"
 [[ -d "$BUNDLE_ROOT" ]] || fail "bundle root does not exist"
+ADMISSION_ROOT="${PARTICLE_RELEASE_ADMISSION_ROOT:-}"
+ADMITTED_BUNDLE_ROOT="${PARTICLE_RELEASE_BUNDLE_ROOT:-}"
+[[ "${PARTICLE_RELEASE_ARCHIVE_SHA256:-}" =~ ^[0-9a-f]{64}$ \
+    && -n "$ADMISSION_ROOT" && ! -L "$ADMISSION_ROOT" && -d "$ADMISSION_ROOT" \
+    && "$(stat -c '%u:%a' "$ADMISSION_ROOT")" == "0:2750" \
+    && "$BUNDLE_ROOT" == "$ADMITTED_BUNDLE_ROOT" && "$BUNDLE_ROOT" == "$ADMISSION_ROOT/payload/"* ]] \
+    || fail "use the preinstalled release admission control"
 VERIFY="$BUNDLE_ROOT/Masterserver/deployment/realm-network-v3/verify_bundle.py"
 [[ -f "$VERIFY" ]] || fail "bundle verifier is missing"
 PYTHONDONTWRITEBYTECODE=1 python3 "$VERIFY" "$BUNDLE_ROOT" --expected-version "$EXPECTED_VERSION" || fail "bundle verification failed"

@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 from io import BytesIO
 import json
@@ -350,6 +351,63 @@ print('Archived validation helper imports: PASS')
     imported = run_bounded([sys.executable, "-B", "-c", import_probe, str(bundle_root)],
         cwd=tmp_path, timeout=10, env=dict(os.environ, PYTHONPATH=str(ROOT.parent)))
     assert imported.returncode == 0, imported.stdout
+
+
+def test_release_admission_snapshots_and_extracts_a_legitimate_archive(tmp_path, monkeypatch):
+    admission = _load("release_admission")
+    monkeypatch.setattr(admission, "ARCHIVE_ROOT", tmp_path)
+    archive_path = tmp_path / "candidate.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        root = tarfile.TarInfo("particle-release")
+        root.type = tarfile.DIRTYPE
+        root.mode = 0o755
+        archive.addfile(root)
+        payload = b"print('authenticated candidate')\n"
+        source = tarfile.TarInfo("particle-release/Masterserver/app/main.py")
+        source.mode = 0o644
+        source.size = len(payload)
+        archive.addfile(source, BytesIO(payload))
+    expected = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+    snapshot = tmp_path / "snapshot.tar.gz"
+
+    admission.snapshot_verified_archive(archive_path, snapshot, expected)
+    release_root = admission.extract_verified_archive(snapshot, tmp_path / "extracted")
+
+    assert release_root == tmp_path / "extracted" / "particle-release"
+    assert (release_root / "Masterserver/app/main.py").read_bytes() == payload
+    assert not ((release_root / "Masterserver/app/main.py").stat().st_mode & 0o022)
+
+
+def test_release_admission_rejects_changed_archive_before_extraction(tmp_path, monkeypatch):
+    admission = _load("release_admission")
+    monkeypatch.setattr(admission, "ARCHIVE_ROOT", tmp_path)
+    archive_path = tmp_path / "candidate.tar.gz"
+    archive_path.write_bytes(b"attacker-controlled archive")
+
+    with pytest.raises(ValueError, match="independently approved SHA-256"):
+        admission.snapshot_verified_archive(archive_path, tmp_path / "snapshot.tar.gz", "0" * 64)
+
+    assert not (tmp_path / "extracted").exists()
+
+
+@pytest.mark.parametrize("unsafe_kind", ["escape", "symlink"])
+def test_release_admission_rejects_unsafe_archive_members(tmp_path, unsafe_kind):
+    admission = _load("release_admission")
+    snapshot = tmp_path / "snapshot.tar.gz"
+    with tarfile.open(snapshot, "w:gz") as archive:
+        root = tarfile.TarInfo("particle-release")
+        root.type = tarfile.DIRTYPE
+        archive.addfile(root)
+        member = tarfile.TarInfo(
+            "particle-release/../escape" if unsafe_kind == "escape" else "particle-release/link"
+        )
+        if unsafe_kind == "symlink":
+            member.type = tarfile.SYMTYPE
+            member.linkname = "/etc/shadow"
+        archive.addfile(member, BytesIO(b"") if unsafe_kind == "escape" else None)
+
+    with pytest.raises(ValueError, match="unsafe member path|regular files and directories"):
+        admission.extract_verified_archive(snapshot, tmp_path / "extracted")
 
 
 @pytest.mark.parametrize(("case", "error"), [
@@ -829,6 +887,8 @@ def test_operator_scripts_are_path_bounded_and_preflight_is_non_mutating():
     preflight = (DEPLOYMENT / "scripts" / "preflight.sh").read_text(encoding="utf-8")
     cutover = (DEPLOYMENT / "scripts" / "cutover.sh").read_text(encoding="utf-8")
     rollback = (DEPLOYMENT / "scripts" / "rollback.sh").read_text(encoding="utf-8")
+    admission = (DEPLOYMENT / "release_admission.py").read_text(encoding="utf-8")
+    vps_setup = (DEPLOYMENT / "VPS_SETUP.md").read_text(encoding="utf-8")
     active_preflight = "\n".join(
         line for line in preflight.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
@@ -837,6 +897,8 @@ def test_operator_scripts_are_path_bounded_and_preflight_is_non_mutating():
         assert forbidden not in active_preflight
     assert 'CURRENT="/opt/particle-masterserver"' in cutover
     assert 'STAGE="/opt/particle-masterserver-stage"' in cutover
+    assert 'TRUSTED_STORAGE_GUARD="/usr/local/lib/particle-masterserver/storage_guard.py"' in cutover
+    assert '"$DEPLOY_ROOT/storage_guard.py" --verify-role' not in cutover
     assert 'mv -- "$CURRENT" "$BACKUP/app"' in cutover
     assert "PARTICLE_ADVERTISE_V3=true" in (DEPLOYMENT / "config" / "realm-network-v3.env.delta").read_text(encoding="utf-8")
     assert "--rollback-v3-dark" in rollback
@@ -858,6 +920,18 @@ def test_operator_scripts_are_path_bounded_and_preflight_is_non_mutating():
     )[0]
     assert "Cloudflare TURN key ID" not in direct_branch
     assert "credential-generation" not in direct_branch
+    admission_main = admission.split("def main() -> int:", 1)[1]
+    assert admission_main.index("snapshot_verified_archive(") < admission_main.index("extract_verified_archive(")
+    assert admission_main.index("extract_verified_archive(") < admission_main.index("subprocess.run(")
+    assert "hmac.compare_digest(digest.hexdigest(), expected_sha256)" in admission
+    assert "os.O_NOFOLLOW | os.O_NONBLOCK" in admission
+    assert "use the preinstalled release admission control" in preflight + cutover
+    assert "/usr/local/lib/particle-masterserver/release_admission.py" in vps_setup
+    assert "-o root -g particle -m 2750 /var/cache/particle-release-admission" in vps_setup
+    storage_policy = json.loads((DEPLOYMENT / "config" / "storage-policy.json.example").read_text())
+    assert "/var/cache/particle-release-admission" in storage_policy["roots"]
+    assert '"$DEPLOY/storage_guard.py"' not in vps_setup
+    assert 'bash "$DEPLOY/scripts/cutover.sh"' not in vps_setup
 
 
 def test_frozen_aarch64_locks_remain_in_the_release_policy():
