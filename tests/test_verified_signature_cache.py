@@ -59,6 +59,12 @@ def test_signed_object_cache_hits_still_canonicalize_mutable_payload_and_reject_
 def test_cached_signature_never_caches_state_lease_expiry_role_or_route_policy():
     trust = NodeTrust(Config())
     lease = trust.issue_state_channel_lease(trust.public_key_raw.hex(), ROUTE, CHANNEL, "client")
+    claims = lease["payload"]
+    assert claims["format"] == "particle-state-channel-lease/2"
+    assert claims["keyHash"] == hashlib.sha256(trust.public_key_raw).hexdigest()
+    assert claims["clientId"] == "client:" + claims["keyHash"]
+    unbound = trust.sign_object({**claims, "clientId": "victim-client"})
+    assert not trust.verify_state_channel_lease(unbound, channel_id=CHANNEL, now=claims["issuedAt"])
     issued, expires = lease["payload"]["issuedAt"], lease["payload"]["expiresAt"]
     with patch("app.trust.verify_signature", wraps=verify_signature) as verified:
         assert trust.verify_state_channel_lease(lease, channel_id=CHANNEL, now=issued)

@@ -14,6 +14,7 @@ from .canonical import canonical_json_bytes
 from .state_channel_authority import AuthorityProofError, verify_publication
 from .state_channel_relay_leases import RelayLeaseAuthority, RelayLeaseError, require, verify_owner_grant
 from .strict_json import StrictJsonError, loads_strict
+from .trust import STATE_CHANNEL_LEASE_FORMAT, state_channel_client_id, state_channel_client_matches
 
 
 class StateChannelFederation:
@@ -139,10 +140,13 @@ class StateChannelFederation:
             require(hashlib.sha256(raw).hexdigest() == expected and self.mesh.trust.verify_signed_object(lease, raw),
                     "state-relay-edge-signature-invalid", 401)
             claims = lease["payload"]
-            fields = {"format", "issuer", "keyHash", "routeTag", "channelId", "role", "issuedAt", "expiresAt"}
-            require(set(claims) == fields and claims["format"] == "particle-state-channel-lease/1"
+            fields = {"format", "issuer", "keyHash", "clientId", "routeTag", "channelId", "role", "issuedAt", "expiresAt"}
+            require(set(claims) == fields and claims["format"] == STATE_CHANNEL_LEASE_FORMAT
                     and claims["issuer"] == node_id and claims["role"] in {"authority", "client"}
                     and isinstance(claims["keyHash"], str) and len(claims["keyHash"]) == 64
+                    and state_channel_client_matches(
+                        claims, state_channel_client_id(claims["keyHash"], claims["role"])
+                    )
                     and type(claims["issuedAt"]) is int and type(claims["expiresAt"]) is int
                     and claims["issuedAt"] <= self._now() // 1000 < claims["expiresAt"]
                     and 0 < claims["expiresAt"] - claims["issuedAt"] <= self.config.state_sse_lease_ttl_seconds,
@@ -238,6 +242,7 @@ class StateChannelFederation:
         if operation == "stream.open":
             client = body.get("clientId")
             require(isinstance(client, str) and 1 <= len(client.encode("utf-8")) <= 128, "state-stream-client-invalid", 400)
+            require(state_channel_client_matches(claims, client), "state-stream-client-mismatch", 403)
             require(await self.broker.enter(route, channel, role), "state-stream-capacity", 503)
             deadline = self._activation(body["ownerGrant"])
             if deadline is None:
@@ -259,6 +264,7 @@ class StateChannelFederation:
             stream = self.streams.get(stream_id)
             require(stream and stream["edge"] == node_id and stream["routeTag"] == route and stream["channelId"] == channel
                     and stream["role"] == role and stream["keyHash"] == claims["keyHash"]
+                    and state_channel_client_matches(claims, stream["clientId"])
                     and stream["transportEpoch"] == grant["transportEpoch"], "state-stream-invalid", 401)
             after, generation, initial = body.get("after"), body.get("generation"), body.get("initial")
             require(type(after) is int and after >= 0 and type(initial) is bool
@@ -286,8 +292,9 @@ class StateChannelFederation:
                          else _valid_message(message, channel, kinds))
         require(valid_message and isinstance(sender, str)
                 and 1 <= len(sender.encode("utf-8")) <= 128, "state-relay-message-invalid", 400)
+        require(state_channel_client_matches(claims, sender), "state-relay-client-mismatch", 403)
         if role == "client":
-            require(message.get("clientId") == sender, "state-relay-client-mismatch", 403)
+            require(state_channel_client_matches(claims, message.get("clientId")), "state-relay-client-mismatch", 403)
             require(await self.broker.has_authority(route, channel), "state-channel-no-authority", 409)
         else:
             try:
