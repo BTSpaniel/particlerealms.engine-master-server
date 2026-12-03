@@ -17,7 +17,7 @@ from fastapi.responses import JSONResponse
 from .canonical import canonical_json_bytes
 from .config import Config
 from .health import readiness_reasons, relay_startup_remaining
-from .hub import Hub
+from .hub import Hub, REPLAY_PUBLIC
 from .metrics import Metrics, V3_HANDLER_COUNTERS
 from .protocol import PROTOCOL_VERSIONS, ProtocolError, validate_v3_message
 from .rate_limits import TokenBucket
@@ -503,7 +503,10 @@ async def _handle_v3_rendezvous(
         return
     replay_key = f"v3:{session_id}:{payload['messageId']}:{payload['sequence']}"
     if payload["sequence"] <= session["last_signal_sequence"] or not hub.check_and_mark_seen(
-        replay_key, config.dedupe_window_seconds,
+        replay_key,
+        config.dedupe_window_seconds,
+        domain=REPLAY_PUBLIC,
+        principal=hub.session_replay_principal(session_id),
     ):
         metrics.increment("v3_replay_rejections")
         await _v3_error(websocket, "replay", "message id and sequence were already accepted", message.get("id"))

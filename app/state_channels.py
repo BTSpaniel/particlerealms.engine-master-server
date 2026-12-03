@@ -23,7 +23,7 @@ from fastapi.responses import StreamingResponse
 
 from .canonical import canonical_json_bytes
 from .config import Config
-from .hub import Hub
+from .hub import Hub, REPLAY_STATE_CHANNEL
 from .metrics import Metrics
 from .session_crypto import verify_signature
 from .state_channel_relay_leases import RelayLeaseError
@@ -601,7 +601,12 @@ def create_state_channel_router(
         if len(signature) != 64 or not verify_signature(public_key, canonical_json_bytes(lease_request), signature):
             raise HTTPException(status_code=401, detail="State Channel lease proof failed")
         dedupe_key = "state-lease:" + hashlib.sha256(canonical_json_bytes(lease_request)).hexdigest()
-        if not hub.check_and_mark_seen(dedupe_key, config.dedupe_window_seconds):
+        if not hub.check_and_mark_seen(
+            dedupe_key,
+            config.dedupe_window_seconds,
+            domain=REPLAY_STATE_CHANNEL,
+            principal=key_hash,
+        ):
             raise HTTPException(status_code=409, detail="State Channel lease request was replayed")
         owner = None
         if federated:

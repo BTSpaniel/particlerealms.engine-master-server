@@ -16,6 +16,7 @@ import time
 import uuid
 
 from .canonical import canonical_json_bytes
+from .hub import REPLAY_FEDERATION
 from .protocol import ProtocolError, validate_v3_message
 from .session_crypto import _load_public_key, verify_signature
 from .strict_json import StrictJsonError, loads_strict
@@ -272,10 +273,16 @@ class V3Federation:
             if not verify_signature(bytes.fromhex(source["peer"]["identityKeyHex"]), canonical_json_bytes(signed), bytes.fromhex(payload["signatureHex"])):
                 return False
             replay = f"v3-mesh:{node_id}:{payload['fromSessionId']}:{payload['messageId']}:{payload['sequence']}"
-            if not self.mesh.hub.check_and_mark_seen(replay, self.config.dedupe_window_seconds):
+            if not self.mesh.hub.check_and_mark_seen(
+                replay, self.config.dedupe_window_seconds,
+                domain=REPLAY_FEDERATION, principal=source["peer"]["identityKeyId"],
+            ):
                 return False
             sequence_key = f"v3-mesh-sequence:{node_id}:{payload['fromSessionId']}:{payload['sequence']}"
-            if not self.mesh.hub.check_and_mark_seen(sequence_key, self.config.dedupe_window_seconds):
+            if not self.mesh.hub.check_and_mark_seen(
+                sequence_key, self.config.dedupe_window_seconds,
+                domain=REPLAY_FEDERATION, principal=source["peer"]["identityKeyId"],
+            ):
                 return False
             if not self.mesh.hub.global_message_limiter.try_consume():
                 self.mesh.metrics.increment("node_mesh_v3_capacity_rejections")
