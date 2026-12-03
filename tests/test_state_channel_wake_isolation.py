@@ -9,7 +9,7 @@ import time
 import pytest
 
 from app.state_channel_relay_leases import RelayLeaseError
-from tests.test_state_channel_broker_bounds import CHANNEL, ROUTE, broker, projection
+from tests.test_state_channel_broker_bounds import CHANNEL, ROUTE, broker, projection, subscriber
 
 
 async def pending_poll(service, route=ROUTE, channel=CHANNEL, *, after=0, generation=None):
@@ -32,7 +32,7 @@ async def cancel_polls(*tasks):
 def test_unrelated_publication_does_not_complete_a_pending_poll(other):
     async def check():
         service = broker(state_sse_heartbeat_seconds=10)
-        assert await service.enter(ROUTE, CHANNEL, "client")
+        assert await service.enter(subscriber())
         waiting = await pending_poll(service)
         try:
             await service.publish(*other, {**projection(), "channelId": other[1]}, "authority")

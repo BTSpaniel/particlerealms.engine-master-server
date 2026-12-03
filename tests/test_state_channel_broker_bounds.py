@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from app.metrics import Metrics
-from app.state_channels import StateChannelBroker, StateChannelPayloadTooLarge, _valid_timestamp
+from app.state_channels import StateChannelBroker, StateChannelPayloadTooLarge, StateChannelSubscriber, _valid_timestamp
 
 
 ROUTE = "a" * 64
@@ -22,12 +22,19 @@ def broker(**overrides):
     config = dict(
         state_sse_messages_per_channel=8, state_sse_max_channels=8,
         state_sse_max_connections=8, state_sse_channel_idle_seconds=1,
+        state_sse_reserved_connections=2, state_sse_max_connections_per_key=6,
+        state_sse_max_connections_per_lease=4, state_sse_max_connections_per_route=6,
+        state_sse_max_connections_per_edge=6,
         state_sse_heartbeat_seconds=0.001, state_sse_max_retained_bytes=33554432,
         state_sse_max_snapshot_bytes=1048576, state_sse_replay_batch_bytes=262144,
         state_sse_replay_batch_messages=32,
     )
     config.update(overrides)
     return StateChannelBroker(SimpleNamespace(**config), Metrics())
+
+
+def subscriber(*, route=ROUTE, channel=CHANNEL, role="client", key="key-a", lease="lease-a", edge=None):
+    return StateChannelSubscriber(route, channel, role, key, lease, edge)
 
 
 def projection(sequence=1, data=None, kind="snapshot"):
@@ -44,7 +51,8 @@ def test_route_namespace_covers_replay_snapshots_and_authority_presence():
     async def check():
         service = broker()
         other = "b" * 64
-        assert await service.enter(ROUTE, CHANNEL, "authority")
+        authority = subscriber(role="authority")
+        assert await service.enter(authority)
         await service.publish(ROUTE, CHANNEL, projection(), "authority")
         assert await service.has_authority(ROUTE, CHANNEL)
         assert not await service.has_authority(other, CHANNEL)
@@ -52,8 +60,92 @@ def test_route_namespace_covers_replay_snapshots_and_authority_presence():
         assert (await service.wait_after(other, CHANNEL, 0, "client", "reader"))["records"] == []
         await service.publish(other, CHANNEL, projection(data={"other": True}), "authority")
         assert (await service.snapshot(ROUTE, CHANNEL))["data"] == {"value": 1}
-        await service.leave(ROUTE, CHANNEL, "authority")
+        await service.leave(authority)
         assert not await service.has_authority(ROUTE, CHANNEL)
+    asyncio.run(check())
+
+
+def test_subscriber_identity_uses_signed_claims_not_signature_encoding():
+    claims = {
+        "format": "particle-state-channel-lease/1", "issuer": "edge-a", "keyHash": "1" * 64,
+        "routeTag": ROUTE, "channelId": CHANNEL, "role": "client", "issuedAt": 1, "expiresAt": 61,
+    }
+    first = StateChannelSubscriber.from_lease({"payload": claims, "keyId": "a", "signatureHex": "1" * 128})
+    equivalent = StateChannelSubscriber.from_lease({"payload": claims, "keyId": "a", "signatureHex": "2" * 128})
+    renewed = StateChannelSubscriber.from_lease({
+        "payload": {**claims, "issuedAt": 2, "expiresAt": 62}, "keyId": "a", "signatureHex": "3" * 128,
+    })
+
+    assert first == equivalent
+    assert first.lease_hash != renewed.lease_hash and first.key_hash == renewed.key_hash
+
+
+def test_lease_and_key_quotas_span_routes_edges_and_release_exactly():
+    async def check():
+        service = broker(
+            state_sse_max_connections=10, state_sse_reserved_connections=2,
+            state_sse_max_connections_per_key=3, state_sse_max_connections_per_lease=2,
+            state_sse_max_connections_per_route=8, state_sse_max_connections_per_edge=8,
+        )
+        first = subscriber(key="key-a", lease="lease-a", edge="edge-a")
+        renewed = subscriber(route="b" * 64, key="key-a", lease="lease-b", edge="edge-b")
+        extra = subscriber(route="c" * 64, key="key-a", lease="lease-c", edge="edge-c")
+        unrelated = subscriber(route="d" * 64, key="key-b", lease="lease-d", edge="edge-d")
+
+        assert await service.enter(first)
+        assert await service.enter(first)
+        assert not await service.enter(first)
+        assert await service.enter(renewed)
+        assert not await service.enter(extra)
+        assert await service.enter(unrelated)
+        assert service.connections == 4
+
+        await service.leave(first)
+        await service.leave(first)
+        await service.leave(first)
+        assert service.connections == 2 and "lease-a" not in service._connections_by_lease
+        assert await service.enter(extra)
+
+    asyncio.run(check())
+
+
+def test_route_and_authenticated_edge_quotas_preserve_other_scopes():
+    async def check():
+        service = broker(
+            state_sse_max_connections=10, state_sse_reserved_connections=2,
+            state_sse_max_connections_per_key=8, state_sse_max_connections_per_lease=8,
+            state_sse_max_connections_per_route=3, state_sse_max_connections_per_edge=4,
+        )
+        for index in range(3):
+            assert await service.enter(subscriber(key=f"key-{index}", lease=f"lease-{index}", edge="edge-a"))
+        assert not await service.enter(subscriber(key="key-3", lease="lease-3", edge="edge-b"))
+        assert await service.enter(subscriber(route="b" * 64, key="key-4", lease="lease-4", edge="edge-a"))
+        assert not await service.enter(subscriber(route="c" * 64, key="key-5", lease="lease-5", edge="edge-a"))
+        assert await service.enter(subscriber(route="c" * 64, key="key-5", lease="lease-5", edge="edge-b"))
+
+    asyncio.run(check())
+
+
+def test_reserved_slots_accept_only_first_streams_for_new_keys():
+    async def check():
+        service = broker(
+            state_sse_max_connections=6, state_sse_reserved_connections=2,
+            state_sse_max_connections_per_key=4, state_sse_max_connections_per_lease=4,
+            state_sse_max_connections_per_route=4, state_sse_max_connections_per_edge=4,
+        )
+        admitted = []
+        for index in range(4):
+            current = subscriber(route=f"{index + 1:064x}", key=f"key-{index}", lease=f"lease-{index}", edge=f"edge-{index}")
+            admitted.append(current)
+            assert await service.enter(current)
+        repeat = subscriber(route="5" * 64, key="key-0", lease="lease-repeat", edge="edge-repeat")
+        assert not await service.enter(repeat)
+        assert await service.enter(subscriber(route="6" * 64, key="key-4", lease="lease-4", edge="edge-4"))
+        assert await service.enter(subscriber(route="7" * 64, key="key-5", lease="lease-5", edge="edge-5"))
+        assert not await service.enter(subscriber(route="8" * 64, key="key-6", lease="lease-6", edge="edge-6"))
+        await service.leave(admitted[0])
+        assert await service.enter(subscriber(route="9" * 64, key="key-6", lease="lease-6", edge="edge-6"))
+
     asyncio.run(check())
 
 

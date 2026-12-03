@@ -17,6 +17,7 @@ import sys
 import time
 from collections import deque
 from copy import deepcopy
+from dataclasses import dataclass
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -49,6 +50,32 @@ GENERATION_ID = re.compile(r"^[0-9a-f]{32}$")
 
 class StateChannelPayloadTooLarge(ValueError):
     """A cumulative snapshot exceeds the configured retained-size boundary."""
+
+
+@dataclass(frozen=True)
+class StateChannelSubscriber:
+    """Quota identity derived only from verified, signed lease claims."""
+
+    route_tag: str
+    channel_id: str
+    role: str
+    key_hash: str
+    lease_hash: str
+    edge_id: str | None = None
+
+    @classmethod
+    def from_lease(cls, lease: dict, *, edge_id: str | None = None) -> StateChannelSubscriber:
+        claims = lease["payload"]
+        return cls(
+            route_tag=claims["routeTag"],
+            channel_id=claims["channelId"],
+            role=claims["role"],
+            key_hash=claims["keyHash"],
+            # Hash the signed payload rather than its ECDSA encoding so an
+            # equivalent high/low-S signature cannot become another lease.
+            lease_hash=hashlib.sha256(canonical_json_bytes(claims)).hexdigest(),
+            edge_id=edge_id,
+        )
 
 
 def _retained_size(value) -> int:
@@ -212,7 +239,64 @@ class StateChannelBroker:
         self._wait_scopes: dict[tuple[str, str], tuple[asyncio.Condition, int]] = {}
         self._pending_waits = 0
         self.connections = 0
+        self._active_subscribers: dict[StateChannelSubscriber, int] = {}
+        self._connections_by_key: dict[str, int] = {}
+        self._connections_by_lease: dict[str, int] = {}
+        self._connections_by_route: dict[str, int] = {}
+        self._connections_by_edge: dict[str, int] = {}
         self.retained_bytes = 0
+
+    @staticmethod
+    def _increment_count(counts: dict, key) -> None:
+        counts[key] = counts.get(key, 0) + 1
+
+    @staticmethod
+    def _decrement_count(counts: dict, key) -> None:
+        remaining = counts.get(key, 0) - 1
+        if remaining > 0:
+            counts[key] = remaining
+        else:
+            counts.pop(key, None)
+
+    def _subscriber_capacity_available(self, subscriber: StateChannelSubscriber) -> bool:
+        if self.connections >= self.config.state_sse_max_connections:
+            return False
+        # The final reserve accepts only a first stream for a new signed key.
+        # Existing principals cannot consume capacity held for newcomers.
+        reserve_at = self.config.state_sse_max_connections - self.config.state_sse_reserved_connections
+        if self.connections >= reserve_at and self._connections_by_key.get(subscriber.key_hash, 0) > 0:
+            return False
+        quotas = (
+            (self._connections_by_key, subscriber.key_hash, self.config.state_sse_max_connections_per_key),
+            (self._connections_by_lease, subscriber.lease_hash, self.config.state_sse_max_connections_per_lease),
+            (self._connections_by_route, subscriber.route_tag, self.config.state_sse_max_connections_per_route),
+        )
+        if any(counts.get(key, 0) >= limit for counts, key, limit in quotas):
+            return False
+        return (subscriber.edge_id is None
+                or self._connections_by_edge.get(subscriber.edge_id, 0)
+                < self.config.state_sse_max_connections_per_edge)
+
+    def _record_subscriber(self, subscriber: StateChannelSubscriber) -> None:
+        self.connections += 1
+        self._increment_count(self._active_subscribers, subscriber)
+        self._increment_count(self._connections_by_key, subscriber.key_hash)
+        self._increment_count(self._connections_by_lease, subscriber.lease_hash)
+        self._increment_count(self._connections_by_route, subscriber.route_tag)
+        if subscriber.edge_id is not None:
+            self._increment_count(self._connections_by_edge, subscriber.edge_id)
+
+    def _release_subscriber(self, subscriber: StateChannelSubscriber) -> bool:
+        if self._active_subscribers.get(subscriber, 0) < 1:
+            return False
+        self.connections -= 1
+        self._decrement_count(self._active_subscribers, subscriber)
+        self._decrement_count(self._connections_by_key, subscriber.key_hash)
+        self._decrement_count(self._connections_by_lease, subscriber.lease_hash)
+        self._decrement_count(self._connections_by_route, subscriber.route_tag)
+        if subscriber.edge_id is not None:
+            self._decrement_count(self._connections_by_edge, subscriber.edge_id)
+        return True
 
     def _new_channel(self, scope: tuple[str, str]) -> dict:
         state = {
@@ -443,11 +527,12 @@ class StateChannelBroker:
             self._measure()
             self._notify_scope(scope)
 
-    async def enter(self, route_tag: str, channel_id: str, role: str) -> bool:
+    async def enter(self, subscriber: StateChannelSubscriber) -> bool:
         async with self.condition:
-            if self.connections >= self.config.state_sse_max_connections:
+            if not self._subscriber_capacity_available(subscriber):
+                self.metrics.increment("state_sse_capacity_rejections")
                 return False
-            scope = (route_tag, channel_id)
+            scope = (subscriber.route_tag, subscriber.channel_id)
             state = self.channels.get(scope)
             if state is None:
                 await self._prune_locked()
@@ -460,18 +545,19 @@ class StateChannelBroker:
                 self.channels[scope] = state
                 self.retained_bytes += state["retainedBytes"]
                 self._measure()
-            self.connections += 1
-            state["authorities" if role == "authority" else "clients"] += 1
+            self._record_subscriber(subscriber)
+            state["authorities" if subscriber.role == "authority" else "clients"] += 1
             state["lastActivity"] = time.monotonic()
             self.metrics.gauge("state_sse_connections", self.connections)
             return True
 
-    async def leave(self, route_tag: str, channel_id: str, role: str) -> None:
+    async def leave(self, subscriber: StateChannelSubscriber) -> None:
         async with self.condition:
-            state = self.channels.get((route_tag, channel_id))
-            self.connections = max(0, self.connections - 1)
-            if state:
-                key = "authorities" if role == "authority" else "clients"
+            if not self._release_subscriber(subscriber):
+                return
+            state = self.channels.get((subscriber.route_tag, subscriber.channel_id))
+            if state is not None:
+                key = "authorities" if subscriber.role == "authority" else "clients"
                 state[key] = max(0, state[key] - 1)
                 state["lastActivity"] = time.monotonic()
             self.metrics.gauge("state_sse_connections", self.connections)
@@ -649,8 +735,9 @@ def create_state_channel_router(
                 pass
         after = max(0, after)
         owner = owner_for(request) if federation is not None and federation.enabled else None
+        subscriber = StateChannelSubscriber.from_lease(lease) if owner is None else None
         remote_stream = await relay("stream.open", lease, owner, clientId=clientId) if owner else None
-        if owner is None and not await broker.enter(route_tag, channel_id, role):
+        if subscriber is not None and not await broker.enter(subscriber):
             raise HTTPException(status_code=503, detail="State Channel subscriber capacity reached", headers={"Retry-After": "1"})
 
         async def stream():
@@ -695,7 +782,7 @@ def create_state_channel_router(
                     except RelayLeaseError:
                         pass  # The owner also expires abandoned subscriptions at the grant deadline.
                 else:
-                    await broker.leave(route_tag, channel_id, role)
+                    await broker.leave(subscriber)
 
         return StreamingResponse(stream(), media_type="text/event-stream", headers={
             "Cache-Control": "no-store, no-transform",

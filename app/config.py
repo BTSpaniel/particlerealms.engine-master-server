@@ -130,7 +130,15 @@ class Config:
     state_sse_max_channels: int = _env_int("PARTICLE_STATE_SSE_MAX_CHANNELS", 4096)
     state_sse_messages_per_channel: int = _env_int("PARTICLE_STATE_SSE_MESSAGES_PER_CHANNEL", 2048)
     state_sse_max_message_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_MESSAGE_BYTES", 262144)
-    state_sse_max_connections: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS", 4096)
+    # Match the reference edge's total connection ceiling, then apportion that
+    # shared pool so one reusable bearer lease, key, route or federated edge
+    # cannot consume every subscriber slot.
+    state_sse_max_connections: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS", 256)
+    state_sse_reserved_connections: int = _env_int("PARTICLE_STATE_SSE_RESERVED_CONNECTIONS", 64)
+    state_sse_max_connections_per_key: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_KEY", 16)
+    state_sse_max_connections_per_lease: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_LEASE", 8)
+    state_sse_max_connections_per_route: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_ROUTE", 128)
+    state_sse_max_connections_per_edge: int = _env_int("PARTICLE_STATE_SSE_MAX_CONNECTIONS_PER_EDGE", 160)
     state_sse_max_retained_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_RETAINED_BYTES", 33554432)
     state_sse_max_snapshot_bytes: int = _env_int("PARTICLE_STATE_SSE_MAX_SNAPSHOT_BYTES", 1048576)
     state_sse_replay_batch_bytes: int = _env_int("PARTICLE_STATE_SSE_REPLAY_BATCH_BYTES", 262144)
@@ -273,6 +281,11 @@ class Config:
             "state_sse_messages_per_channel": (1, 65_536),
             "state_sse_max_message_bytes": (1024, 8 * 1024 * 1024),
             "state_sse_max_connections": (1, 100_000),
+            "state_sse_reserved_connections": (1, 100_000),
+            "state_sse_max_connections_per_key": (1, 100_000),
+            "state_sse_max_connections_per_lease": (1, 100_000),
+            "state_sse_max_connections_per_route": (1, 100_000),
+            "state_sse_max_connections_per_edge": (1, 100_000),
             "state_sse_rate_burst": (1, 100_000),
             "node_mesh_replica_count": (1, 8),
             "node_mesh_membership_epoch": (1, 2**31 - 1),
@@ -368,6 +381,17 @@ class Config:
                 raise ValueError(f"{name} must be a positive integer")
         if self.state_sse_max_snapshot_bytes > self.state_sse_max_retained_bytes:
             raise ValueError("state_sse_max_snapshot_bytes must fit retained memory budget")
+        subscriber_capacity = self.state_sse_max_connections - self.state_sse_reserved_connections
+        if subscriber_capacity < 1:
+            raise ValueError("state_sse_reserved_connections must leave subscriber capacity")
+        for name in (
+            "state_sse_max_connections_per_key", "state_sse_max_connections_per_lease",
+            "state_sse_max_connections_per_route", "state_sse_max_connections_per_edge",
+        ):
+            if getattr(self, name) > subscriber_capacity:
+                raise ValueError(f"{name} must preserve state_sse_reserved_connections")
+        if self.state_sse_max_connections_per_lease > self.state_sse_max_connections_per_key:
+            raise ValueError("state_sse_max_connections_per_lease cannot exceed the per-key limit")
         if (type(self.state_sse_relay_clock_skew_seconds) is not int or self.state_sse_relay_clock_skew_seconds < 1
                 or type(self.state_sse_relay_lease_seconds) is not int
                 or not 4 * self.state_sse_relay_clock_skew_seconds < self.state_sse_relay_lease_seconds <= 120):
