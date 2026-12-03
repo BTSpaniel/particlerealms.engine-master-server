@@ -98,6 +98,7 @@ def test_environment_delta_preserves_secrets_and_adds_only_bounded_v3_values(tmp
     assert "PARTICLE_METRICS_TOKEN=a-secret-value-that-must-remain-byte-for-byte" in result
     assert "PARTICLE_ADVERTISE_V3=true" in result
     assert "PARTICLE_V3_ATLAS_ENABLED=true" in result
+    assert "PARTICLE_V3_MAX_ATLAS_RECORDS_PER_ISSUER_PER_SCOPE=8" in result
     assert "PARTICLE_TURN_DISABLED=true" in result
     assert "PARTICLE_READINESS_REQUIRE_TURN=false" in result
     assert "PARTICLE_PUBLIC_V3_WS_URL=wss://discovery.particlerealms.online/v3/ws" in result

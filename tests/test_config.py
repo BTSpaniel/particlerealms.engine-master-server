@@ -33,6 +33,7 @@ from app.config import V3_ATLAS_ENVELOPE_RESERVE_BYTES, Config, _env_bool, _env_
     {"manifest_ttl_seconds": -1},
     {"v3_max_atlas_records": 0},
     {"v3_max_atlas_records_per_scope": 0},
+    {"v3_max_atlas_records_per_issuer_per_scope": 0},
     {"v3_max_atlas_payload_bytes": 0},
     {"v3_atlas_max_ttl_seconds": 1},
     {"v3_atlas_rate_burst": 0},

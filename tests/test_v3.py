@@ -721,6 +721,45 @@ def test_v3_atlas_global_capacity_rejections_do_not_accumulate_empty_scopes():
     assert len(store._scopes) == 1
 
 
+def test_v3_atlas_issuer_scope_quota_reserves_capacity_and_releases_expired_records():
+    config = Config(
+        v3_atlas_enabled=True,
+        v3_max_atlas_records=8,
+        v3_max_atlas_records_per_scope=3,
+        v3_max_atlas_records_per_issuer_per_scope=2,
+    )
+    store = V3AtlasStore(config, Metrics())
+    private_key, public_raw = _identity()
+    peer_private_key, peer_public_raw = _identity()
+    scope_tag = "d" * 64
+    now = int(time.time())
+
+    issuer_records = [
+        _atlas_record(private_key, public_raw, scope_tag, now + offset)
+        for offset in range(3)
+    ]
+    assert store.publish(issuer_records[0], expected_key_hex=public_raw.hex(), now=now) is True
+    assert store.publish(issuer_records[1], expected_key_hex=public_raw.hex(), now=now + 1) is True
+    with pytest.raises(AtlasValidationError, match="issuer scope capacity"):
+        store.publish(issuer_records[2], expected_key_hex=public_raw.hex(), now=now + 2)
+
+    peer_record = _atlas_record(peer_private_key, peer_public_raw, scope_tag, now + 2)
+    assert store.publish(peer_record, expected_key_hex=peer_public_raw.hex(), now=now + 2) is True
+    assert set(item["advertisementId"] for item in store.query(scope_tag, now=now + 2)) == {
+        issuer_records[0]["advertisementId"],
+        issuer_records[1]["advertisementId"],
+        peer_record["advertisementId"],
+    }
+
+    replacement = _atlas_record(private_key, public_raw, scope_tag, now + 60)
+    assert store.publish(replacement, expected_key_hex=public_raw.hex(), now=now + 60) is True
+    remaining = store.query(scope_tag, now=now + 60)
+    assert issuer_records[0] not in remaining
+    assert issuer_records[1] in remaining
+    assert peer_record in remaining
+    assert replacement in remaining
+
+
 def test_v3_atlas_accepts_the_advertised_default_maximum_payload_over_http():
     config = Config(advertise_v3=True, v3_atlas_enabled=True)
     app = create_app(config)
@@ -748,6 +787,8 @@ def test_v3_atlas_records_propagate_over_bounded_trusted_node_messages():
             advertise_v3=True,
             v3_atlas_enabled=True,
             v3_atlas_mesh_enabled=True,
+            v3_max_atlas_records_per_scope=2,
+            v3_max_atlas_records_per_issuer_per_scope=1,
             node_mesh_enabled=True,
             node_mesh_require_mtls=False,
         )
@@ -779,7 +820,8 @@ def test_v3_atlas_records_propagate_over_bounded_trusted_node_messages():
         local.connections = {"node-b": socket}
         private_key, public_raw = _identity()
         scope_tag = "c" * 64
-        record = _atlas_record(private_key, public_raw, scope_tag, int(time.time()))
+        now = int(time.time())
+        record = _atlas_record(private_key, public_raw, scope_tag, now)
         assert local_atlas.publish(record, expected_key_hex=public_raw.hex()) is True
         assert await local.publish_atlas(record) is True
         assert len(socket.messages) == 1 and socket.messages[0]["type"] == "ATLAS_PUBLISH"
@@ -787,6 +829,27 @@ def test_v3_atlas_records_propagate_over_bounded_trusted_node_messages():
         assert remote_atlas.query(scope_tag) == [record]
         await remote._handle_message("node-a", _MeshSocket(), socket.messages[0])
         assert remote_atlas.count() == 1
+        issuer_limited = _atlas_record(private_key, public_raw, scope_tag, now + 1)
+        await remote._handle_message(
+            "node-a", _MeshSocket(), remote._message("ATLAS_PUBLISH", {
+                "originNodeId": "node-a",
+                "membershipEpoch": remote.config.node_mesh_membership_epoch,
+                "record": issuer_limited,
+            }),
+        )
+        assert remote_atlas.count() == 1
+        peer_private_key, peer_public_raw = _identity()
+        peer_record = _atlas_record(peer_private_key, peer_public_raw, scope_tag, now + 1)
+        await remote._handle_message(
+            "node-a", _MeshSocket(), remote._message("ATLAS_PUBLISH", {
+                "originNodeId": "node-a",
+                "membershipEpoch": remote.config.node_mesh_membership_epoch,
+                "record": peer_record,
+            }),
+        )
+        assert {item["advertisementId"] for item in remote_atlas.query(scope_tag)} == {
+            record["advertisementId"], peer_record["advertisementId"],
+        }
         tampered = {**record, "ciphertextHex": "00" * 64}
         await remote._handle_message(
             "node-a", _MeshSocket(), remote._message("ATLAS_PUBLISH", {
@@ -795,21 +858,21 @@ def test_v3_atlas_records_propagate_over_bounded_trusted_node_messages():
                 "record": tampered,
             }),
         )
-        assert remote_atlas.count() == 1
+        assert remote_atlas.count() == 2
         stale_epoch = remote._message("ATLAS_PUBLISH", {
             "originNodeId": "node-a",
             "membershipEpoch": remote.config.node_mesh_membership_epoch + 1,
             "record": record,
         })
         await remote._handle_message("node-a", _MeshSocket(), stale_epoch)
-        assert remote_atlas.count() == 1
+        assert remote_atlas.count() == 2
         return local_metrics.snapshot(), remote_metrics.snapshot()
 
     local_snapshot, remote_snapshot = asyncio.run(run())
     assert local_snapshot["counters"]["node_mesh_atlas_replications"] == 1
-    assert remote_snapshot["counters"]["node_mesh_atlas_received"] == 1
+    assert remote_snapshot["counters"]["node_mesh_atlas_received"] == 2
     assert remote_snapshot["counters"]["node_mesh_atlas_duplicates"] == 1
-    assert remote_snapshot["counters"]["node_mesh_atlas_validation_rejections"] == 1
+    assert remote_snapshot["counters"]["node_mesh_atlas_validation_rejections"] == 2
     assert remote_snapshot["counters"]["node_mesh_atlas_epoch_rejections"] == 1
 
 
