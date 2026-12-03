@@ -241,6 +241,11 @@ class QuorumGateway:
         require(body.get("format") == "particle-currency-request-v2" and body.get("ledgerId") == self.ledger_id
                 and body.get("networkId") == self.network_id and (expected_action is None or body.get("action") == expected_action), "quorum-request-binding-invalid")
         require((trusted_height is None) == (trusted_hash is None), "quorum-trust-hint-incomplete")
+        if trusted_height is not None:
+            # A legacy caller may echo the operator pin for compatibility, but
+            # must never replace the configured anchor used for finality.
+            require(_int(trusted_height, 1, 2**53 - 1) == self.trust["trustedHeight"]
+                    and digest_id(trusted_hash) == self.trust["trustedHash"], "quorum-trust-pin-mismatch", 409)
         try:
             await asyncio.wait_for(self.limit.acquire(), 0.1)
         except TimeoutError as error:
@@ -248,11 +253,6 @@ class QuorumGateway:
         try:
             await self.initialize()
             trust = dict(self.trust)
-            if trusted_height is not None:
-                trust["trustedHeight"], trust["trustedHash"] = _int(trusted_height, 1, 2**53 - 1), digest_id(trusted_hash)
-                header = (await self._header(trust["trustedHeight"]))["header"]
-                require("sha256:256:" + header_hash(header).hex() == trust["trustedHash"], "quorum-trust-pin-mismatch", 409)
-                trust["trustedAt"] = _millis(header["time"])
             require(trust["trustedAt"] + trust["trustingPeriodMs"] > self.clock(), "quorum-trust-expired", 409)
             digest, deadline = hashlib.sha256(raw).hexdigest().upper(), time.monotonic() + 20
             located = await self._rpc("tx", {"hash": digest, "prove": False}, missing=True)
