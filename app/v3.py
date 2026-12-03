@@ -237,10 +237,10 @@ def create_v3_router(
             await websocket.close(code=1008, reason="origin not allowed")
             return
         await websocket.accept()
-        if hub.session_count() >= config.max_concurrency:
+        session_id = hub.admit_session(websocket)
+        if session_id is None:
             await websocket.close(code=1013, reason="capacity")
             return
-        session_id = hub.create_session(websocket)
         proof_deadline = time.monotonic() + config.proof_deadline_seconds
         metrics.increment("v3_sessions_created")
         try:
@@ -334,9 +334,10 @@ async def _handle_v3_message(
             metrics.increment("v3_admission_rejections")
             await _v3_error(websocket, "bad-grant", "V3 admission grant is invalid or expired", message.get("id"))
             return
+        public_key_raw = bytes.fromhex(identity_key_hex)
         challenge = generate_challenge()
         session["challenge"] = challenge
-        session["public_key_raw"] = bytes.fromhex(identity_key_hex)
+        session["public_key_raw"] = public_key_raw
         hub.set_v3_identity(session_id, identity_key_hex, encryption_key_hex)
         manifest = trust.manifest_v3()
         await send_json_frame(websocket, {
@@ -361,6 +362,11 @@ async def _handle_v3_message(
         if not verify_signature(session["public_key_raw"], session["challenge"], bytes.fromhex(payload["signatureHex"])):
             metrics.increment("v3_proof_failures")
             await _v3_error(websocket, "prove-failed", "signature did not verify", message.get("id"))
+            return
+        if not hub.claim_admission_key(session_id, session["public_key_raw"]):
+            await _v3_error(websocket, "capacity", "admission key session limit reached", message.get("id"))
+            await websocket.close(code=1013, reason="admission key capacity")
+            hub.remove_session(session_id)
             return
         session["proven"] = True
         session["challenge"] = None

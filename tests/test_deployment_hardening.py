@@ -12,7 +12,7 @@ def test_reference_edge_has_finite_dos_boundaries():
     nginx = (ROOT / "nginx" / "particle-masterserver.conf.example").read_text(encoding="utf-8")
     for directive in (
         "limit_conn_zone $binary_remote_addr",
-        "limit_conn particle_per_ip 160",
+        "limit_conn particle_per_ip 48",
         "limit_conn particle_total 256",
         "limit_req zone=particle_general burst=384 nodelay",
         "limit_req zone=particle_sensitive burst=128 nodelay",

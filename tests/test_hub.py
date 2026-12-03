@@ -4,6 +4,7 @@
 
 import asyncio
 import time
+from types import SimpleNamespace
 
 from app.config import Config
 from app.hub import Hub
@@ -16,14 +17,46 @@ def make_hub(**overrides) -> Hub:
 
 
 class FakeWebSocket:
-    def __init__(self):
+    def __init__(self, host=None):
         self.sent = []
+        if host is not None:
+            self.client = SimpleNamespace(host=host)
 
     async def send_json(self, data):
         self.sent.append(data)
 
     async def close(self, code, reason):
         self.closed = (code, reason)
+
+
+def test_address_admission_normalizes_sources_and_allows_other_addresses():
+    hub = make_hub(max_concurrency=8, max_sessions_per_address=2, session_capacity_reserve=1)
+    first = hub.admit_session(FakeWebSocket("192.0.2.10"))
+    second = hub.admit_session(FakeWebSocket("::ffff:192.0.2.10"))
+    assert first is not None and second is not None
+    assert hub.claim_admission_key(first, b"first-key") is True
+    assert hub.claim_admission_key(second, b"rotated-key") is True
+    assert hub.admit_session(FakeWebSocket("192.0.2.10")) is None
+    assert hub.admit_session(FakeWebSocket("198.51.100.20")) is not None
+
+
+def test_address_admission_reserves_global_capacity_for_another_source():
+    hub = make_hub(max_concurrency=4, max_sessions_per_address=4, session_capacity_reserve=1)
+    assert all(hub.admit_session(FakeWebSocket("192.0.2.10")) for _ in range(3))
+    assert hub.admit_session(FakeWebSocket("192.0.2.10")) is None
+    assert hub.admit_session(FakeWebSocket("198.51.100.20")) is not None
+    assert hub.session_count() == 4
+
+
+def test_admission_key_quota_releases_when_owning_session_is_removed():
+    hub = make_hub(max_sessions_per_admission_key=1)
+    first = hub.admit_session(FakeWebSocket("192.0.2.10"))
+    second = hub.admit_session(FakeWebSocket("198.51.100.20"))
+    assert first is not None and second is not None
+    assert hub.claim_admission_key(first, b"shared-key") is True
+    assert hub.claim_admission_key(second, b"shared-key") is False
+    hub.remove_session(first)
+    assert hub.claim_admission_key(second, b"shared-key") is True
 
 
 def test_attach_route_creates_route_and_lists_subscribers():

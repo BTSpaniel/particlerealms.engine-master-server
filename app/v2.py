@@ -214,10 +214,10 @@ def create_v2_router(
         # RFC 6455 Sec-WebSocket-Protocol token. The namespace is therefore
         # negotiated and enforced in every signed/validated envelope.
         await websocket.accept()
-        if hub.session_count() >= config.max_concurrency:
+        session_id = hub.admit_session(websocket)
+        if session_id is None:
             await websocket.close(code=1013, reason="capacity")
             return
-        session_id = hub.create_session(websocket)
         proof_deadline = time.monotonic() + config.proof_deadline_seconds
         try:
             while True:
@@ -328,9 +328,10 @@ async def _handle_v2_message(
             metrics.increment("admission_rejections")
             await _v2_error(websocket, "bad-grant", "admission grant is invalid or expired", message.get("id"))
             return
+        public_key_raw = bytes.fromhex(identity_key_hex)
         challenge = generate_challenge()
         sess["challenge"] = challenge
-        sess["public_key_raw"] = bytes.fromhex(identity_key_hex)
+        sess["public_key_raw"] = public_key_raw
         sess["proven"] = False
         hub.set_v2_identity(session_id, identity_key_hex, payload["encryptionKeyHex"])
         manifest = trust.manifest()
@@ -358,6 +359,11 @@ async def _handle_v2_message(
         if not sess.get("challenge") or not verify_signature(sess.get("public_key_raw"), sess["challenge"], signature):
             metrics.increment("proof_failures")
             await _v2_error(websocket, "prove-failed", "signature did not verify", message.get("id"))
+            return
+        if not hub.claim_admission_key(session_id, sess["public_key_raw"]):
+            await _v2_error(websocket, "capacity", "admission key session limit reached", message.get("id"))
+            await websocket.close(code=1013, reason="admission key capacity")
+            hub.remove_session(session_id)
             return
         sess["proven"] = True
         sess["challenge"] = None

@@ -177,6 +177,9 @@ keys outside the repository.
 | `PARTICLE_MAX_V1_ROUTES_PER_SESSION` | 8 | legacy V1 route limit |
 | `PARTICLE_MAX_FANOUT` | 16 | maximum relay fanout |
 | `PARTICLE_MAX_CONCURRENCY` | 128 | readiness/capacity limit |
+| `PARTICLE_MAX_SESSIONS_PER_ADDRESS` | 64 | application session limit for one normalized client address |
+| `PARTICLE_MAX_SESSIONS_PER_ADMISSION_KEY` | 4 | concurrent session limit for one HELLO key |
+| `PARTICLE_SESSION_CAPACITY_RESERVE` | 1 | minimum global slots one address cannot consume |
 | server `--limit-concurrency` | 192 | transport headroom above the 128-session application gate |
 | `PARTICLE_MAX_JSON_DEPTH` | 16 | pre-decode JSON nesting limit |
 | `PARTICLE_MAX_JSON_NODES` | 512 | decoded JSON structural-node limit |

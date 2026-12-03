@@ -62,6 +62,9 @@ class Config:
     max_fanout: int = _env_int("PARTICLE_MAX_FANOUT", 16)
     max_hops: int = _env_int("PARTICLE_MAX_HOPS", 3)
     max_concurrency: int = _env_int("PARTICLE_MAX_CONCURRENCY", 128)
+    max_sessions_per_address: int = _env_int("PARTICLE_MAX_SESSIONS_PER_ADDRESS", 64)
+    max_sessions_per_admission_key: int = _env_int("PARTICLE_MAX_SESSIONS_PER_ADMISSION_KEY", 4)
+    session_capacity_reserve: int = _env_int("PARTICLE_SESSION_CAPACITY_RESERVE", 1)
     max_json_depth: int = _env_int("PARTICLE_MAX_JSON_DEPTH", 16)
     max_json_nodes: int = _env_int("PARTICLE_MAX_JSON_NODES", 512)
     max_dedupe_entries: int = _env_int("PARTICLE_MAX_DEDUPE_ENTRIES", 65536)
@@ -244,6 +247,9 @@ class Config:
             "max_fanout": (1, 256),
             "max_hops": (1, 16),
             "max_concurrency": (1, 100_000),
+            "max_sessions_per_address": (1, 100_000),
+            "max_sessions_per_admission_key": (1, 100_000),
+            "session_capacity_reserve": (1, 100_000),
             "max_json_depth": (2, 64),
             "max_json_nodes": (16, 100_000),
             "max_dedupe_entries": (1024, 10_000_000),
