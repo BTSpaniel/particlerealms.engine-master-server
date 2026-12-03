@@ -150,8 +150,8 @@ class _FinalizedService(SettlementService):
         # lookup would spend the recovery reserve without adding replay safety.
         exact(payload, {"requestId"}, {"originalRequest"})
         request_id = identifier(payload["requestId"])
-        if db.execute("SELECT 1 FROM currency_requests WHERE passport_id=? AND request_id=?",
-                      (identity["passportId"], request_id)).fetchone():
+        from .outcomes import request_outcome
+        if request_outcome(db, identity["passportId"], request_id) is not None:
             return super()._operation(db, payload, identity, reference, now)
         original = payload.get("originalRequest")
         if original is None:

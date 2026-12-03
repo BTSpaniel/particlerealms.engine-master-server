@@ -193,11 +193,16 @@ class SettlementService:
                 # grants and lineage at the actual authority/commit boundary.
                 now = self.clock()
                 body, identity = self.authenticate_request(envelope, now, allow_expired=True, allow_history=True)
-                self._accept_identity(db, identity, persist=action != "wallet.operation")
-                previous = db.execute("SELECT request_digest,response FROM currency_requests WHERE passport_id=? AND request_id=?", (owner, body["requestId"])).fetchone()
+                # A replay must validate stored lineage and revocations, but a
+                # negative nonce must not allocate attacker-controlled identity
+                # history merely because it was retried.
+                self._accept_identity(db, identity, persist=False)
+                from .outcomes import request_outcome
+                previous = request_outcome(db, owner, body["requestId"])
                 if previous:
                     require(previous["request_digest"] == request_digest, "request-id-conflict", 409)
                     return self._response(body["requestId"], json.loads(previous["response"])["body"]["result"], now, response_ledger, request_digest=request_digest)
+                self._accept_identity(db, identity, persist=action != "wallet.operation")
                 require(self.network_is_active(body["networkId"]) or action == "wallet.operation", "network-policy-retired", 403)
                 require(now < body["expiresAt"], "request-expired", 401)
                 cached = self.read_replay.get(owner, body["requestId"], request_digest, now) if self.enable_read_replay else None
@@ -527,12 +532,13 @@ class SettlementService:
             # It still requires valid lineage, signatures and action scope.
             body, original_identity = self.authenticate_request(original, issued, allow_history=True)
             require(body["requestId"] == request_id and original_identity["passportId"] == identity["passportId"], "operation-owner-mismatch", 403)
-        row = db.execute("SELECT request_digest,response,request_envelope FROM currency_requests WHERE passport_id=? AND request_id=?", (identity["passportId"], request_id)).fetchone()
+        from .outcomes import record_rejection, request_outcome
+        row = request_outcome(db, identity["passportId"], request_id)
         if row:
             if original is not None:
                 require(row["request_digest"] == content_id(body, "particle-currency.request", body["format"]), "request-id-conflict", 409)
             result = json.loads(row["response"])["body"]["result"]
-            action = json.loads(row["request_envelope"])["body"]["action"]
+            action = row["action"] if row["action"] is not None else json.loads(row["request_envelope"])["body"]["action"]
             state = "not-committed" if result.get("error", {}).get("code") == "operation-expired-uncommitted" else "committed"
             return {"state": state, "requestId": request_id, "action": action, "result": result}
         if original is None:
@@ -540,12 +546,10 @@ class SettlementService:
         if body["expiresAt"] > now:
             return {"state": "not-found", "requestId": request_id}
         result = {"error": {"code": "operation-expired-uncommitted", "message": "Original operation expired without committing."}}
-        response = self._response(request_id, result, now,
-                                   self.ledger_id if body.get("ledgerId") else None, network_id=body["networkId"],
-                                   request_digest=content_id(body, "particle-currency.request", body["format"]))
         if hasattr(self.store, "admit_growth"):
             self.store.admit_growth(db, recovery=False)
-        db.execute("INSERT INTO currency_requests VALUES (?,?,?,?,?)", (identity["passportId"], request_id, content_id(body, "particle-currency.request", body["format"]), canonical(response), canonical(original)))
+        record_rejection(self, db, body, result, now,
+                         self.ledger_id if body.get("ledgerId") else None, network_id=body["networkId"])
         return {"state": "not-committed", "requestId": request_id, "action": body["action"], "reason": "request-expired"}
 
     def _resource_quote_slots(self, db, owner):
