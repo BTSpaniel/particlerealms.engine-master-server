@@ -8,6 +8,7 @@
     "/var/lib/particle-masterserver",
     "/var/backups/particle-masterserver",
     "/var/cache/particle-masterserver",
+    "/var/cache/particle-release-admission",
     "/var/log/particle-masterserver",
     "/var/lib/particle-turn",
     "/etc/particle-masterserver"

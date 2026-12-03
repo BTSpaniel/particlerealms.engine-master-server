@@ -89,31 +89,42 @@ It binds protocol negotiation, endpoint reachability, default SSE leases, and
 verified multi-provider swarm retry/cache behavior into the release receipt.
 
 Transfer the `.tar.gz`, `.manifest.json`, and `.sha256` files by the owner's
-normal authenticated administrative channel into
-`/tmp/realm-network-v3-handoff` on the Pi. Do not transfer the local receipt
-separately; its verified copy is already inside the archive.
+normal authenticated administrative channel beneath
+`/var/cache/particle-masterserver/handoff` on the Pi. Deliver the archive's
+64-character SHA-256 to the owner through a separate authenticated channel;
+the adjacent checksum and manifest travel with the archive and are not an
+independent trust anchor. Do not transfer the local receipt separately; its
+verified copy is already inside the archive.
 
-## 2. Verify and extract on the Pi
+## 2. Install admission controls and verify without extracting
+
+Before receiving the handoff, install `storage_guard.py` and
+`release_admission.py` from a separately authenticated checkout at the approved
+revision. Never install either control from the candidate archive:
 
 ```bash
-cd /tmp/realm-network-v3-handoff
-RELEASE=particle-masterserver-realm-network-v3-2026.10.24-r9
-sha256sum -c "$RELEASE.sha256"
-tar --no-same-owner --no-same-permissions -xzf "$RELEASE.tar.gz"
-python3 "$RELEASE/Masterserver/deployment/realm-network-v3/verify_bundle.py" "$PWD/$RELEASE" --expected-version 2026.10.24-r9
+sudo install -d -o root -g root -m 0755 /usr/local/lib/particle-masterserver
+sudo install -o root -g root -m 0755 deployment/realm-network-v3/storage_guard.py /usr/local/lib/particle-masterserver/storage_guard.py
+sudo install -o root -g root -m 0755 deployment/realm-network-v3/release_admission.py /usr/local/lib/particle-masterserver/release_admission.py
+sudo install -d -o root -g particle -m 2750 /var/cache/particle-release-admission
 ```
 
-Expected output:
+Set the raw archive path and the digest received independently. This optional
+preview hashes bytes only; it does not extract or execute the candidate. The
+preinstalled admission control repeats the check against a root-owned snapshot
+before it extracts anything.
 
-```text
-particle-masterserver-realm-network-v3-2026.10.24-r9.tar.gz: OK
-Bundle verification: PASS (version 2026.10.24-r9, N files)
-Persistent key policy: PASS (/etc/particle-masterserver is external and absent)
+```bash
+PARTICLE_RELEASE_ARCHIVE=/var/cache/particle-masterserver/handoff/particle-masterserver-realm-network-v3-2026.10.24-r9.tar.gz
+PARTICLE_RELEASE_ARCHIVE_SHA256=replace-with-64-lowercase-hex-from-independent-channel
+printf '%s  %s\n' "$PARTICLE_RELEASE_ARCHIVE_SHA256" "$PARTICLE_RELEASE_ARCHIVE" | sha256sum --check --strict
 ```
 
-`N` is the exact file count embedded in `RELEASE-MANIFEST.json`; the verifier
-fails on a missing, extra, changed, linked, set-id, key-like, or private-key
-file.
+Do not run `tar`, a verifier, preflight, or cutover from the handoff tree. The
+admission control rejects a digest mismatch, archive links and special files,
+unsafe paths, duplicate members, set-id members, and oversized input before
+candidate execution. Candidate inventory verification still rejects missing,
+extra, changed, key-like, or private-key files after archive authentication.
 
 ## 3. Install managed TURN credentials and apply the edge delta
 
@@ -138,7 +149,17 @@ rules only and have no TURN dependency.
 ## 4. Run the non-mutating preflight
 
 ```bash
-sudo bash "$PWD/$RELEASE/Masterserver/deployment/realm-network-v3/scripts/preflight.sh" --bundle-root "$PWD/$RELEASE" --version 2026.10.24-r9 --turn-mode cloudflare
+: "${PARTICLE_PREFLIGHT_PEAK_BYTES:?Set the admitted archive snapshot and extraction peak}"
+TRUSTED_DEPLOY=/usr/local/lib/particle-masterserver
+sudo /usr/bin/python3 -I -B "$TRUSTED_DEPLOY/storage_guard.py" \
+  --policy /etc/particle-masterserver/storage-policy.json \
+  --planned-bytes "$PARTICLE_PREFLIGHT_PEAK_BYTES" \
+  --log-name deployment --max-seconds 1800 -- \
+  /usr/bin/python3 -I -B "$TRUSTED_DEPLOY/release_admission.py" \
+  --archive "$PARTICLE_RELEASE_ARCHIVE" \
+  --archive-sha256 "$PARTICLE_RELEASE_ARCHIVE_SHA256" \
+  --version 2026.10.24-r9 --action preflight -- \
+  --profile pi-aarch64 --mode upgrade --turn-mode cloudflare
 ```
 
 Expected final output:
@@ -151,8 +172,9 @@ Signing-key pin (public): 64 lowercase hexadecimal characters
 No files, packages, services, firewall rules, or Pi state were modified.
 ```
 
-Preflight reads the external environment and performs one bounded provider
-probe without printing credentials or modifying Pi state.
+Admission creates a root-only authenticated extraction under the registered
+cache root. Candidate preflight then reads the external environment and performs
+one bounded provider probe without printing credentials or modifying Pi state.
 
 Before continuing, compare that pin character-for-character with the pin in
 the already-released dual-stack client trust configuration. A mismatch is a
@@ -161,9 +183,17 @@ hard stop; do not activate V3 and do not infer trust from the online manifest.
 ## 5. Perform the one-shot cutover
 
 ```bash
-sudo bash "$PWD/$RELEASE/Masterserver/deployment/realm-network-v3/scripts/cutover.sh" \
-  --bundle-root "$PWD/$RELEASE" \
-  --version 2026.10.24-r9 \
+: "${PARTICLE_DEPLOY_PEAK_BYTES:?Set the admitted conservative additional peak bytes}"
+TRUSTED_DEPLOY=/usr/local/lib/particle-masterserver
+sudo /usr/bin/python3 -I -B "$TRUSTED_DEPLOY/storage_guard.py" \
+  --policy /etc/particle-masterserver/storage-policy.json \
+  --planned-bytes "$PARTICLE_DEPLOY_PEAK_BYTES" \
+  --log-name deployment --max-seconds 1800 -- \
+  /usr/bin/python3 -I -B "$TRUSTED_DEPLOY/release_admission.py" \
+  --archive "$PARTICLE_RELEASE_ARCHIVE" \
+  --archive-sha256 "$PARTICLE_RELEASE_ARCHIVE_SHA256" \
+  --version 2026.10.24-r9 --action cutover -- \
+  --profile pi-aarch64 --mode upgrade \
   --public-v3-ws-url wss://discovery.particlerealms.online/v3/ws \
   --advertise-v3 true \
   --turn-mode cloudflare \
@@ -201,12 +231,15 @@ V1/V2, and preserves the failed tree under that backup directory.
 ## 6. Repeat local post-cutover acceptance
 
 This is optional if the embedded cutover smoke passed, but it produces a
-second immutable receipt without displaying credentials:
+second immutable receipt without displaying credentials. Set
+`PARTICLE_ADMITTED_BUNDLE_ROOT` to the retained bundle path recorded by the
+release admission control:
 
 ```bash
+: "${PARTICLE_ADMITTED_BUNDLE_ROOT:?Set the retained authenticated bundle root}"
 sudo /opt/particle-masterserver/.venv/bin/python \
   /opt/particle-masterserver/deployment/realm-network-v3/scripts/post_deploy_smoke.py \
-  --bundle-root "$PWD/$RELEASE" \
+  --bundle-root "$PARTICLE_ADMITTED_BUNDLE_ROOT" \
   --expect-v3 true \
   --expect-atlas true \
   --expect-turn-mode cloudflare \
@@ -268,7 +301,7 @@ acceptance passes. Loopback is required because the hardened public edge
 intentionally returns 404 for `/metrics`:
 
 ```bash
-cd "/tmp/realm-network-v3-handoff/$RELEASE"
+cd "$PARTICLE_ADMITTED_BUNDLE_ROOT"
 sudo /opt/particle-masterserver/.venv/bin/python tests/network/mesh_test.py --protocol v3 \
   --url ws://127.0.0.1:8080/v3/ws \
   --http-url http://127.0.0.1:8080 \

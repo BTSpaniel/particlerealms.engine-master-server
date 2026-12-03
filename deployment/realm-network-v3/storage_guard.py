@@ -27,7 +27,8 @@ MAX_LOG = 10_000_000
 REQUIRED_ROOTS = (
     "/opt/particle-masterserver", "/opt/particle-masterserver-stage",
     "/var/lib/particle-masterserver", "/var/backups/particle-masterserver",
-    "/var/cache/particle-masterserver", "/var/log/particle-masterserver",
+    "/var/cache/particle-masterserver", "/var/cache/particle-release-admission",
+    "/var/log/particle-masterserver",
     "/var/lib/particle-turn", "/etc/particle-masterserver",
 )
 CONTROL = Path("/var/lib/particle-masterserver/storage-control")

@@ -33,7 +33,20 @@ production data on the PC or WSL. Step 10 is executed on the server only.
    with venv support, nginx, coturn, cloudflared, systemd and a non-login
    `particle` service account. These are server provisioning operations; the
    deployment scripts do not install operating-system packages automatically.
-   Keep the existing Pi installation available as a rollback host.
+   Keep the existing Pi installation available as a rollback host. From a
+   separately authenticated checkout at the approved revision, preinstall the
+   release controls outside every candidate bundle:
+
+   ```bash
+   sudo install -d -o root -g root -m 0755 /usr/local/lib/particle-masterserver
+   sudo install -o root -g root -m 0755 deployment/realm-network-v3/storage_guard.py /usr/local/lib/particle-masterserver/storage_guard.py
+   sudo install -o root -g root -m 0755 deployment/realm-network-v3/release_admission.py /usr/local/lib/particle-masterserver/release_admission.py
+   sudo install -d -o root -g particle -m 2750 /var/cache/particle-release-admission
+   ```
+
+   Do not install or refresh these controls from a release handoff. Their fixed,
+   root-owned copies authenticate the candidate before any candidate file is
+   extracted or executed.
 3. **Prepare owned directories.** `/opt/particle-masterserver` is the live
    runtime; `/opt/particle-masterserver-stage` is the single reusable stage.
    Stage, live runtime and `/var/backups/particle-masterserver` must be on one
@@ -55,8 +68,13 @@ production data on the PC or WSL. Step 10 is executed on the server only.
    example caps this workload at 5,000,000,000 bytes and preserves 20 GB free.
    The runtime, stage, state, TURN state, backup, cache, log and configuration
    roots are measured. The persistent journal namespace's machine-specific
-   directory is also measured. All archives/extraction belong beneath
-   `/var/cache/particle-masterserver`; no unregistered system-temp staging.
+   directory is also measured. Untrusted archives belong beneath
+   `/var/cache/particle-masterserver`; authenticated extraction is confined to
+   the separately registered, root-owned `/var/cache/particle-release-admission`.
+   The service group receives read/traverse access for storage measurement but
+   no permission to change authenticated bytes.
+   No extraction or unregistered system-temp staging is allowed before the
+   preinstalled control verifies the independently supplied archive digest.
    Host reservations are not cross-host quota enforcement: the canonical
    coordinator must admit the combined allocation before remote growth.
 6. **Configure public networking.** Discovery uses Cloudflare Tunnel to
@@ -98,9 +116,11 @@ production data on the PC or WSL. Step 10 is executed on the server only.
    migrations. The guard refuses that operation and leaves the service stopped
    for forward repair or explicit reconciliation. The old Pi must remain
    inactive as a writer after the VPS becomes primary.
-10. **Deploy on the server.** Set the release path/version and measured peak
-    growth from the admitted manifest. Use the supervisor, not a direct
-    invocation of `cutover.sh`. The guard atomically reserves storage, permits
+10. **Deploy on the server.** Set the raw archive path/version, the measured peak
+    growth from the admitted manifest, and the archive SHA-256 received through
+    an authenticated channel independent of the archive, adjacent checksum, and
+    manifest. Use the preinstalled supervisor and admission control, never a
+    candidate script path. The guard atomically reserves storage, permits
     one deployment producer beside one main runtime and one separately reserved
     quorum runtime, bounds logs and duration, and
     terminates only its owned process group if admission limits are exceeded.
@@ -113,18 +133,21 @@ validators or both workloads fit. Qualify the actual deployment before enabling
 them together.
 
 ```bash
-: "${PARTICLE_RELEASE_ROOT:?Set the verified extracted release root on the server}"
+: "${PARTICLE_RELEASE_ARCHIVE:?Set the unextracted release archive under /var/cache/particle-masterserver}"
+: "${PARTICLE_RELEASE_ARCHIVE_SHA256:?Set the independently approved archive SHA-256}"
 : "${PARTICLE_RELEASE_VERSION:?Set the version from its verified manifest}"
 : "${PARTICLE_PUBLIC_V3_WS_URL:?Set the approved public V3 URL}"
 : "${PARTICLE_DEPLOY_PEAK_BYTES:?Set the admitted conservative additional peak bytes}"
-DEPLOY="$PARTICLE_RELEASE_ROOT/Masterserver/deployment/realm-network-v3"
-sudo python3 -B "$DEPLOY/storage_guard.py" \
+TRUSTED_DEPLOY=/usr/local/lib/particle-masterserver
+sudo /usr/bin/python3 -I -B "$TRUSTED_DEPLOY/storage_guard.py" \
   --policy /etc/particle-masterserver/storage-policy.json \
   --planned-bytes "$PARTICLE_DEPLOY_PEAK_BYTES" \
   --log-name deployment --max-seconds 1800 -- \
-  bash "$DEPLOY/scripts/cutover.sh" \
+  /usr/bin/python3 -I -B "$TRUSTED_DEPLOY/release_admission.py" \
+  --archive "$PARTICLE_RELEASE_ARCHIVE" \
+  --archive-sha256 "$PARTICLE_RELEASE_ARCHIVE_SHA256" \
+  --version "$PARTICLE_RELEASE_VERSION" --action cutover -- \
   --profile ubuntu2404-x86_64 --mode install \
-  --bundle-root "$PARTICLE_RELEASE_ROOT" --version "$PARTICLE_RELEASE_VERSION" \
   --public-v3-ws-url "$PARTICLE_PUBLIC_V3_WS_URL" \
   --advertise-v3 true --turn-mode coturn \
   --atlas-enabled false --atlas-mesh-enabled false

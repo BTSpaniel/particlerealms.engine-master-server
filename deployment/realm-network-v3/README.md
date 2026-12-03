@@ -21,8 +21,10 @@ on the development PC or WSL.
 
 This directory prepares the Phase 9 handoff locally. It never connects to,
 updates, restarts, or otherwise modifies the Raspberry Pi. The server owner is
-the only person who runs `scripts/preflight.sh`, `scripts/cutover.sh`,
-`scripts/post_deploy_smoke.py`, or `scripts/rollback.sh` on that machine.
+the only person who invokes the preinstalled release admission control on that
+machine. Candidate `scripts/preflight.sh` and `scripts/cutover.sh` are reached
+only after that root-owned control authenticates and extracts the archive;
+`scripts/post_deploy_smoke.py` and `scripts/rollback.sh` remain owner-operated.
 
 The archive is intentionally stateless. It contains no Realm state, identity,
 Capsule, Chronicle, branch, organization, database, private key, TURN secret,
@@ -43,6 +45,9 @@ explicit rollback/diagnostic modes.
 
 - [x] Immutable versioned source archive builder.
 - [x] Archive SHA-256 checksum and JSON manifest.
+- [x] Preinstalled root-owned admission control that snapshots the archive,
+  verifies an independently delivered SHA-256, and safely extracts it before
+  any candidate code runs.
 - [x] Internal per-file SHA-256 inventory and extracted-bundle verifier.
 - [x] Frozen aarch64 CPython 3.12 and 3.13 dependency-lock policy.
 - [x] Secret-free V3 environment and Cloudflare rule deltas.

@@ -18,6 +18,7 @@ TURN_MODE=""
 PROFILE="pi-aarch64"
 MODE="upgrade"
 CURRENT="/opt/particle-masterserver"
+TRUSTED_STORAGE_GUARD="/usr/local/lib/particle-masterserver/storage_guard.py"
 BACKUP_ROOT="/var/backups/particle-masterserver"
 ENV_FILE="/etc/particle-masterserver.env"
 UNIT_FILE="/etc/systemd/system/particle-masterserver.service"
@@ -58,11 +59,18 @@ done
 [[ "$ATLAS_ENABLED" != "true" || "$ADVERTISE_V3" == "true" ]] || { printf '%s\n' 'Cutover: FAIL: Atlas requires advertised V3' >&2; exit 1; }
 
 BUNDLE_ROOT="$(readlink -f -- "$BUNDLE_ROOT")"
+ADMISSION_ROOT="${PARTICLE_RELEASE_ADMISSION_ROOT:-}"
+ADMITTED_BUNDLE_ROOT="${PARTICLE_RELEASE_BUNDLE_ROOT:-}"
+[[ "${PARTICLE_RELEASE_ARCHIVE_SHA256:-}" =~ ^[0-9a-f]{64}$ \
+    && -n "$ADMISSION_ROOT" && ! -L "$ADMISSION_ROOT" && -d "$ADMISSION_ROOT" \
+    && "$(stat -c '%u:%a' "$ADMISSION_ROOT")" == "0:2750" \
+    && "$BUNDLE_ROOT" == "$ADMITTED_BUNDLE_ROOT" && "$BUNDLE_ROOT" == "$ADMISSION_ROOT/payload/"* ]] \
+    || { printf '%s\n' 'Cutover: FAIL: use the preinstalled release admission control' >&2; exit 1; }
 SERVER_SOURCE="$BUNDLE_ROOT/Masterserver"
 DEPLOY_ROOT="$SERVER_SOURCE/deployment/realm-network-v3"
 STAGE="/opt/particle-masterserver-stage"
 [[ "$STAGE" == /opt/particle-masterserver-stage && "$CURRENT" == "/opt/particle-masterserver" ]] || { printf '%s\n' 'Cutover: FAIL: deployment path invariant failed' >&2; exit 1; }
-python3 "$DEPLOY_ROOT/storage_guard.py" --verify-role deployment || { printf '%s\n' 'Run cutover through storage_guard.py with an admitted peak allocation and duration' >&2; exit 1; }
+/usr/bin/python3 -I -B "$TRUSTED_STORAGE_GUARD" --verify-role deployment || { printf '%s\n' 'Run cutover through the preinstalled storage guard with an admitted peak allocation and duration' >&2; exit 1; }
 [[ -d "$SERVER_SOURCE/app" ]] || { printf '%s\n' 'Cutover: FAIL: bundle server source is missing' >&2; exit 1; }
 [[ ! -e "$STAGE" ]] || { printf 'Cutover: FAIL: stage already exists: %s\n' "$STAGE" >&2; exit 1; }
 
@@ -175,7 +183,7 @@ install -o root -g root -m 0644 "$CURRENT/systemd/particle-masterserver.service"
 install -d -o root -g root -m 0755 /etc/systemd/journald@particle-masterserver.conf.d
 install -o root -g root -m 0644 "$CURRENT/systemd/journald@particle-masterserver.conf.d/storage.conf" /etc/systemd/journald@particle-masterserver.conf.d/storage.conf
 systemctl daemon-reload
-python3 "$DEPLOY_ROOT/storage_guard.py" --shrink-reservation 20000000
+/usr/bin/python3 -I -B "$TRUSTED_STORAGE_GUARD" --shrink-reservation 20000000
 systemctl start particle-masterserver
 
 "$CURRENT/.venv/bin/python" "$CURRENT/deployment/realm-network-v3/wait_ready.py" --timeout 210
