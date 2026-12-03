@@ -49,11 +49,10 @@ def create_ws_router(hub: Hub, config: Config) -> APIRouter:
             return
         await websocket.accept()
 
-        if hub.session_count() >= config.max_concurrency:
+        session_id = hub.admit_session(websocket)
+        if session_id is None:
             await websocket.close(code=1013)  # "try again later"
             return
-
-        session_id = hub.create_session(websocket)
         proof_deadline = time.monotonic() + config.proof_deadline_seconds
 
         try:
@@ -108,7 +107,7 @@ def create_ws_router(hub: Hub, config: Config) -> APIRouter:
                     if sess.get("challenge") is not None or sess["proven"]:
                         await _send_error(websocket, "invalid-state", "HELLO is only valid once per session")
                     else:
-                        await _handle_hello(session_id, sess, websocket, data)
+                        await _handle_hello(hub, session_id, sess, websocket, data)
                 elif msg_type == "PROVE":
                     if sess["proven"] or sess.get("challenge") is None:
                         await _send_error(websocket, "invalid-state", "PROVE must follow this session's HELLO")
@@ -167,17 +166,18 @@ async def _send_error(websocket: WebSocket, code: str, message: str) -> None:
         pass
 
 
-async def _handle_hello(session_id: str, sess: dict, websocket: WebSocket, data: dict) -> None:
+async def _handle_hello(hub: Hub, session_id: str, sess: dict, websocket: WebSocket, data: dict) -> None:
+    public_key_hex = (data.get("payload") or {}).get("publicKeyHex")
+    public_key_raw = None
+    if public_key_hex:
+        try:
+            public_key_raw = bytes.fromhex(public_key_hex)
+        except ValueError:
+            pass
     challenge = generate_challenge()
     sess["challenge"] = challenge
     sess["proven"] = False
-    sess["public_key_raw"] = None
-    public_key_hex = (data.get("payload") or {}).get("publicKeyHex")
-    if public_key_hex:
-        try:
-            sess["public_key_raw"] = bytes.fromhex(public_key_hex)
-        except ValueError:
-            sess["public_key_raw"] = None
+    sess["public_key_raw"] = public_key_raw
     await send_json_frame(websocket, {
         "protocol": PROTOCOL_VERSIONS["SESSION"],
         "type": "HELLO",
@@ -204,6 +204,11 @@ async def _handle_prove(hub: Hub, session_id: str, sess: dict, websocket: WebSoc
         return
     if not verify_signature(public_key_raw, challenge, signature):
         await _send_error(websocket, "prove-failed", "signature did not verify against the HELLO challenge")
+        return
+    if not hub.claim_admission_key(session_id, public_key_raw):
+        await _send_error(websocket, "capacity", "admission key session limit reached")
+        await websocket.close(code=1013, reason="admission key capacity")
+        hub.remove_session(session_id)
         return
     sess["proven"] = True
     sess["challenge"] = None

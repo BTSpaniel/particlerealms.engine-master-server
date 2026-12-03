@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import ipaddress
 import json
 import time
 import uuid
@@ -45,13 +46,31 @@ class Hub:
 
     # ── Sessions ──────────────────────────────────────────────────────────
 
-    def create_session(self, websocket) -> str:
+    def admit_session(self, websocket) -> str | None:
+        """Allocate a public session without allowing one source to own the pool."""
+        source_address = self._client_address(websocket)
+        if self.session_count() >= self.config.max_concurrency:
+            self.metrics.increment("session_capacity_rejections")
+            return None
+        reserved_limit = max(1, self.config.max_concurrency - self.config.session_capacity_reserve)
+        source_limit = min(self.config.max_sessions_per_address, reserved_limit)
+        source_sessions = sum(
+            session.get("source_address") == source_address for session in self.sessions.values()
+        )
+        if source_sessions >= source_limit:
+            self.metrics.increment("session_address_rejections")
+            return None
+        return self.create_session(websocket, source_address=source_address)
+
+    def create_session(self, websocket, *, source_address: str | None = None) -> str:
         session_id = uuid.uuid4().hex
         if getattr(websocket, "_particle_send_lock", None) is None:
             setattr(websocket, "_particle_send_lock", asyncio.Lock())
         setattr(websocket, "_particle_send_timeout", self.config.outbound_send_timeout_seconds)
         self.sessions[session_id] = {
             "ws": websocket,
+            "source_address": source_address or self._client_address(websocket),
+            "admission_key_id": None,
             "proven": False,
             "challenge": None,
             "public_key_raw": None,
@@ -72,6 +91,42 @@ class Hub:
         self.metrics.increment("sessions_created")
         self.metrics.gauge("active_sessions", len(self.sessions))
         return session_id
+
+    def claim_admission_key(self, session_id: str, public_key_raw: bytes) -> bool:
+        """Bind one cryptographically proven key allocation to a session."""
+        sess = self.sessions.get(session_id)
+        if sess is None:
+            return False
+        key_id = hashlib.sha256(public_key_raw).hexdigest()
+        current_key_id = sess.get("admission_key_id")
+        if current_key_id is not None:
+            return hmac.compare_digest(current_key_id, key_id)
+        key_sessions = sum(
+            other.get("admission_key_id") == key_id for other in self.sessions.values()
+        )
+        reserved_limit = max(1, self.config.max_concurrency - self.config.session_capacity_reserve)
+        key_limit = min(self.config.max_sessions_per_admission_key, reserved_limit)
+        if key_sessions >= key_limit:
+            self.metrics.increment("session_admission_key_rejections")
+            return False
+        sess["admission_key_id"] = key_id
+        return True
+
+    @staticmethod
+    def _client_address(websocket) -> str:
+        client = getattr(websocket, "client", None)
+        host = getattr(client, "host", None)
+        if host is None and isinstance(client, (tuple, list)) and client:
+            host = client[0]
+        if not isinstance(host, str) or not host:
+            return "unknown"
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            return host.casefold()
+        if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        return str(address)
 
     def remove_session(self, session_id: str) -> None:
         sess = self.sessions.pop(session_id, None)

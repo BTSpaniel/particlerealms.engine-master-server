@@ -68,8 +68,8 @@ server {
     if ($remote_addr = 127.0.0.1) { return 403; }
 
     # Slow-header/body and request/connection exhaustion boundaries. The
-    # per-IP burst/connection values intentionally accommodate the 128-client
-    # controlled Pi gate behind one NAT while still placing a finite ceiling.
+    # per-IP request burst accommodates controlled clients behind one NAT. The
+    # connection ceiling stays below the application's 64-session source gate.
     client_max_body_size 64k;
     client_header_timeout 10s;
     client_body_timeout 10s;
@@ -81,7 +81,7 @@ server {
     limit_conn_status 429;
     limit_req_status 429;
     limit_req_log_level notice;
-    limit_conn particle_per_ip 160;
+    limit_conn particle_per_ip 48;
     limit_conn particle_total 256;
     limit_req zone=particle_general burst=384 nodelay;
     limit_req zone=particle_sensitive burst=128 nodelay;
