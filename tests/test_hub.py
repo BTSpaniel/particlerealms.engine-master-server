@@ -6,7 +6,14 @@ import asyncio
 import time
 
 from app.config import Config
-from app.hub import Hub
+from app.hub import (
+    Hub,
+    REPLAY_FEDERATION,
+    REPLAY_NODE,
+    REPLAY_NODE_RPC,
+    REPLAY_PUBLIC,
+    REPLAY_STATE_CHANNEL,
+)
 from app.ws_io import send_json_frame
 
 
@@ -105,27 +112,63 @@ def test_prune_stale_sessions_removes_sessions_past_the_stale_window():
 
 def test_dedupe_check_and_mark_seen():
     hub = make_hub()
-    assert hub.check_and_mark_seen("k1", 60.0) is True
-    assert hub.check_and_mark_seen("k1", 60.0) is False  # duplicate within TTL
+    assert hub.check_and_mark_seen("k1", 60.0, domain=REPLAY_PUBLIC, principal="client-a") is True
+    assert hub.check_and_mark_seen("k1", 60.0, domain=REPLAY_PUBLIC, principal="client-a") is False
+    assert hub.check_and_mark_seen("k1", 60.0, domain=REPLAY_PUBLIC, principal="client-b") is True
+    assert hub.check_and_mark_seen("k1", 60.0, domain=REPLAY_NODE, principal="node-a") is True
 
 
 def test_prune_dedupe_removes_only_expired_entries():
     hub = make_hub()
-    hub.check_and_mark_seen("fresh", 60.0)
-    hub._seen["stale"] = time.monotonic() - 1  # force-expire
+    hub.check_and_mark_seen("fresh", 60.0, domain=REPLAY_PUBLIC, principal="client-a")
+    hub.check_and_mark_seen("stale", -1.0, domain=REPLAY_PUBLIC, principal="client-a")
     removed = hub.prune_dedupe()
     assert removed == 1
-    assert "fresh" in hub._seen
-    assert "stale" not in hub._seen
+    assert "fresh" in hub._seen[REPLAY_PUBLIC]["client-a"]
+    assert "stale" not in hub._seen[REPLAY_PUBLIC]["client-a"]
+    assert hub._seen_sizes[REPLAY_PUBLIC] == 1
 
 
-def test_dedupe_cardinality_fails_closed_at_configured_capacity():
+def test_dedupe_cardinality_fails_closed_per_authenticated_principal():
     hub = make_hub(max_dedupe_entries=1024)
-    for index in range(1024):
-        assert hub.check_and_mark_seen(f"key-{index}", 60.0) is True
-    assert hub.check_and_mark_seen("overflow", 60.0) is False
-    assert len(hub._seen) == 1024
+    for index in range(64):
+        assert hub.check_and_mark_seen(
+            f"key-{index}", 60.0, domain=REPLAY_PUBLIC, principal="client-a",
+        ) is True
+    assert hub.check_and_mark_seen(
+        "overflow", 60.0, domain=REPLAY_PUBLIC, principal="client-a",
+    ) is False
+    assert hub.check_and_mark_seen(
+        "other-client", 60.0, domain=REPLAY_PUBLIC, principal="client-b",
+    ) is True
     assert hub.metrics.snapshot()["counters"]["dedupe_capacity_rejections"] == 1
+
+
+def test_public_dedupe_capacity_cannot_reject_trusted_control_work():
+    hub = make_hub(max_dedupe_entries=1024)
+    for principal_index in range(8):
+        for key_index in range(64):
+            assert hub.check_and_mark_seen(
+                f"public-{principal_index}-{key_index}",
+                60.0,
+                domain=REPLAY_PUBLIC,
+                principal=f"client-{principal_index}",
+            ) is True
+    assert hub.check_and_mark_seen(
+        "public-overflow", 60.0, domain=REPLAY_PUBLIC, principal="client-new",
+    ) is False
+    assert hub.check_and_mark_seen(
+        "node-control", 60.0, domain=REPLAY_NODE, principal="node-a",
+    ) is True
+    assert hub.check_and_mark_seen(
+        "rpc-control", 60.0, domain=REPLAY_NODE_RPC, principal="node-a",
+    ) is True
+    assert hub.check_and_mark_seen(
+        "federation-control", 60.0, domain=REPLAY_FEDERATION, principal="identity-a",
+    ) is True
+    assert hub.check_and_mark_seen(
+        "state-control", 60.0, domain=REPLAY_STATE_CHANNEL, principal="holder-a",
+    ) is True
 
 
 def test_stale_pruning_actively_closes_the_orphaned_socket():

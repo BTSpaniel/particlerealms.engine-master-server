@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from .config import Config
 from .canonical import canonical_json_bytes
-from .hub import Hub
+from .hub import Hub, REPLAY_PUBLIC
 from .health import readiness_reasons, relay_startup_remaining
 from .metrics import Metrics
 from .node_mesh import NodeMesh
@@ -476,7 +476,12 @@ async def _handle_v2_signal(
     replay_key = f"v2:{session_id}:{payload['messageId']}:{payload['sequence']}"
     if (
         payload["sequence"] <= hub.sessions[session_id]["last_signal_sequence"]
-        or not hub.check_and_mark_seen(replay_key, config.dedupe_window_seconds)
+        or not hub.check_and_mark_seen(
+            replay_key,
+            config.dedupe_window_seconds,
+            domain=REPLAY_PUBLIC,
+            principal=hub.session_replay_principal(session_id),
+        )
     ):
         metrics.increment("replay_rejections")
         await _v2_error(websocket, "replay", "message id and sequence were already accepted", message.get("id"))

@@ -7,12 +7,11 @@ Masterserver/app/hub.py — all server-side state, in memory only (network
 plan §6/§43 no-logging policy: no access logs, no message logs, no IP
 database, no peer-history database — everything here resets on restart).
 
-The Hub knows nothing about identity/trust/groups (network plan §12): it
-only tracks which (opaque) session_ids are attached to which (opaque)
-route_ids, with TTL leases, plus a short-lived seen-packet dedupe cache and
-per-session rate limiters. Routes are dynamic (network plan §9) — there is
-no create-route call, only attach (which creates the route entry on first
-attach) and detach (which removes it once empty).
+The Hub does not interpret identity/trust/groups (network plan §12): it
+tracks opaque session and route identifiers, plus caller-supplied replay
+domains and authenticated principal identifiers. Routes are dynamic (network
+plan §9) — there is no create-route call, only attach (which creates the route
+entry on first attach) and detach (which removes it once empty).
 """
 
 from __future__ import annotations
@@ -30,13 +29,45 @@ from .rate_limits import RateLimiterRegistry, TokenBucket
 from .ws_io import send_json_frame
 
 
+REPLAY_PUBLIC = "public"
+REPLAY_NODE = "node"
+REPLAY_NODE_RPC = "node-rpc"
+REPLAY_FEDERATION = "federation"
+REPLAY_STATE_CHANNEL = "state-channel"
+
+# Preserve the configured process-wide bound while reserving capacity for
+# trusted control planes. Public traffic receives the largest share because
+# its admitted message rate is highest, but it cannot consume any trusted
+# partition. Per-principal divisors keep one authenticated producer below its
+# domain ceiling without reducing ordinary public signaling below its 20/s
+# sustained rate over the default replay window.
+_REPLAY_DOMAIN_WEIGHTS = {
+    REPLAY_PUBLIC: 8,
+    REPLAY_NODE: 4,
+    REPLAY_NODE_RPC: 1,
+    REPLAY_FEDERATION: 1,
+    REPLAY_STATE_CHANNEL: 2,
+}
+_REPLAY_WEIGHT_TOTAL = sum(_REPLAY_DOMAIN_WEIGHTS.values())
+_REPLAY_PRINCIPAL_DIVISORS = {
+    REPLAY_PUBLIC: 8,
+    REPLAY_NODE: 2,
+    REPLAY_NODE_RPC: 2,
+    REPLAY_FEDERATION: 2,
+    REPLAY_STATE_CHANNEL: 4,
+}
+
+
 class Hub:
     def __init__(self, config: Config, metrics: Metrics | None = None):
         self.config = config
         self.metrics = metrics or default_metrics
         self.sessions: dict[str, dict] = {}
         self.routes: dict[str, dict[str, float]] = {}
-        self._seen: dict[str, float] = {}
+        self._seen: dict[str, dict[str, dict[str, float]]] = {
+            domain: {} for domain in _REPLAY_DOMAIN_WEIGHTS
+        }
+        self._seen_sizes: dict[str, int] = {domain: 0 for domain in _REPLAY_DOMAIN_WEIGHTS}
         self._outbound_queued_bytes = 0
         self.rate_limiter = RateLimiterRegistry()
         self.global_message_limiter = TokenBucket(
@@ -96,6 +127,17 @@ class Hub:
 
     def session_count(self) -> int:
         return len(self.sessions)
+
+    def session_replay_principal(self, session_id: str) -> str:
+        """Return the stable public-key identity for a proven public session."""
+        session = self.sessions[session_id]
+        identity_key_id = session.get("identity_key_id")
+        if isinstance(identity_key_id, str) and identity_key_id:
+            return identity_key_id
+        public_key = session.get("public_key_raw")
+        if session.get("proven") is not True or not isinstance(public_key, bytes) or not public_key:
+            raise ValueError("replay principal requires a proven public-key session")
+        return hashlib.sha256(public_key).hexdigest()
 
     def set_v2_identity(self, session_id: str, identity_key_hex: str, encryption_key_hex: str) -> None:
         sess = self.sessions[session_id]
@@ -331,25 +373,72 @@ class Hub:
 
     # ── Dedupe (network plan §29) ─────────────────────────────────────────
 
-    def check_and_mark_seen(self, dedupe_key: str, ttl_seconds: float) -> bool:
+    def check_and_mark_seen(
+        self,
+        dedupe_key: str,
+        ttl_seconds: float,
+        *,
+        domain: str,
+        principal: str,
+    ) -> bool:
+        if domain not in self._seen:
+            raise ValueError("unknown replay domain")
+        if not isinstance(principal, str) or not principal:
+            raise ValueError("replay principal must be non-empty")
+
         now = time.monotonic()
-        expires_at = self._seen.get(dedupe_key)
+        partition = self._seen[domain]
+        principal_seen = partition.get(principal)
+        expires_at = principal_seen.get(dedupe_key) if principal_seen is not None else None
         if expires_at is not None and expires_at > now:
             return False
-        if expires_at is None and len(self._seen) >= self.config.max_dedupe_entries:
-            self.prune_dedupe()
-            if len(self._seen) >= self.config.max_dedupe_entries:
+
+        if expires_at is None:
+            domain_capacity = max(
+                1,
+                self.config.max_dedupe_entries * _REPLAY_DOMAIN_WEIGHTS[domain] // _REPLAY_WEIGHT_TOTAL,
+            )
+            principal_capacity = max(1, domain_capacity // _REPLAY_PRINCIPAL_DIVISORS[domain])
+            if (
+                principal_seen is not None and len(principal_seen) >= principal_capacity
+                or self._seen_sizes[domain] >= domain_capacity
+            ):
+                self._prune_dedupe(now, domain=domain)
+                principal_seen = partition.get(principal)
+            if (
+                principal_seen is not None and len(principal_seen) >= principal_capacity
+                or self._seen_sizes[domain] >= domain_capacity
+            ):
                 self.metrics.increment("dedupe_capacity_rejections")
                 return False
-        self._seen[dedupe_key] = now + ttl_seconds
+            if principal_seen is None:
+                # Allocate principal state only after all capacity checks pass.
+                principal_seen = {}
+                partition[principal] = principal_seen
+            self._seen_sizes[domain] += 1
+
+        principal_seen[dedupe_key] = now + ttl_seconds
         return True
 
     def prune_dedupe(self) -> int:
-        now = time.monotonic()
-        stale_keys = [k for k, expires_at in self._seen.items() if expires_at <= now]
-        for k in stale_keys:
-            del self._seen[k]
-        return len(stale_keys)
+        return self._prune_dedupe(time.monotonic())
+
+    def _prune_dedupe(self, now: float, *, domain: str | None = None) -> int:
+        removed = 0
+        domains = (domain,) if domain is not None else tuple(self._seen)
+        for current_domain in domains:
+            partition = self._seen[current_domain]
+            domain_removed = 0
+            for principal, principal_seen in list(partition.items()):
+                stale_keys = [key for key, expires_at in principal_seen.items() if expires_at <= now]
+                for key in stale_keys:
+                    del principal_seen[key]
+                if not principal_seen:
+                    del partition[principal]
+                domain_removed += len(stale_keys)
+            self._seen_sizes[current_domain] -= domain_removed
+            removed += domain_removed
+        return removed
 
 
 async def _close_stale_socket(websocket) -> None:

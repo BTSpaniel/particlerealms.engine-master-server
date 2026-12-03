@@ -16,6 +16,7 @@ import time
 import uuid
 
 from .canonical import canonical_json_bytes
+from .hub import REPLAY_NODE_RPC
 from .state_channel_relay_leases import RelayLeaseError
 from .strict_json import StrictJsonError, loads_strict
 
@@ -187,7 +188,10 @@ class NodeRpc:
             if index != 0 or sum(item[0] == node_id for item in self.incoming) >= 8:
                 return
             if not response and (len(self.workers) >= min(128, self.mesh.config.node_mesh_max_pending_operations)
-                                 or not self.mesh.hub.check_and_mark_seen(f"node-rpc:{node_id}:{call_id}", self.timeout * 2)):
+                                 or not self.mesh.hub.check_and_mark_seen(
+                                     f"node-rpc:{node_id}:{call_id}", self.timeout * 2,
+                                     domain=REPLAY_NODE_RPC, principal=node_id,
+                                 )):
                 return
             try:
                 self._reserve(total)

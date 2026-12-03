@@ -28,7 +28,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 
 from .canonical import canonical_json_bytes
 from .config import Config
-from .hub import Hub
+from .hub import Hub, REPLAY_NODE
 from .metrics import Metrics
 from .protocol import PROTOCOL_VERSIONS, ProtocolError, validate_v2_message
 from .rate_limits import TokenBucket
@@ -367,7 +367,10 @@ class NodeMesh:
                     self.metrics.increment("node_mesh_protocol_rejections")
                     continue
                 if not self.hub.check_and_mark_seen(
-                    f"node:{node_id}:{data['id']}", self.config.dedupe_window_seconds,
+                    f"node:{node_id}:{data['id']}",
+                    self.config.dedupe_window_seconds,
+                    domain=REPLAY_NODE,
+                    principal=node_id,
                 ):
                     self.metrics.increment("node_mesh_replay_rejections")
                     continue

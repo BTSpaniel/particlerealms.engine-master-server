@@ -11,6 +11,7 @@ import time
 import uuid
 
 from .canonical import canonical_json_bytes
+from .hub import REPLAY_STATE_CHANNEL
 from .state_channel_authority import AuthorityProofError, verify_publication
 from .state_channel_relay_leases import RelayLeaseAuthority, RelayLeaseError, require, verify_owner_grant
 from .strict_json import StrictJsonError, loads_strict
@@ -307,7 +308,15 @@ class StateChannelFederation:
                 except AuthorityProofError as exc:
                     raise RelayLeaseError("state-publication-proof-invalid", 403) from exc
                 nonce = f"state-publication:{grant['holderPublicKeyHex']}:{proof['payload']['nonce']}"
-                require(self.mesh.hub.check_and_mark_seen(nonce, 61), "state-publication-replayed", 409)
+                require(
+                    self.mesh.hub.check_and_mark_seen(
+                        nonce, 61,
+                        domain=REPLAY_STATE_CHANNEL,
+                        principal=hashlib.sha256(bytes.fromhex(grant["holderPublicKeyHex"])).hexdigest(),
+                    ),
+                    "state-publication-replayed",
+                    409,
+                )
 
         try:
             if publication_batch:

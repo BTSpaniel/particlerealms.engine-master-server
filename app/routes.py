@@ -31,7 +31,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from .canonical import content_hash_hex
 from .config import Config
-from .hub import Hub
+from .hub import Hub, REPLAY_PUBLIC
 from .protocol import PROTOCOL_VERSIONS, ProtocolError, make_error, validate_v1_message
 from .session_crypto import generate_challenge, verify_signature
 from .strict_json import StrictJsonError, loads_strict
@@ -272,7 +272,12 @@ async def _handle_route_message(hub: Hub, config: Config, session_id: str, webso
         return
 
     dedupe_key = content_hash_hex({"routeId": route_id, "type": msg_type, "payload": payload})
-    if not hub.check_and_mark_seen(dedupe_key, config.dedupe_window_seconds):
+    if not hub.check_and_mark_seen(
+        dedupe_key,
+        config.dedupe_window_seconds,
+        domain=REPLAY_PUBLIC,
+        principal=hub.session_replay_principal(session_id),
+    ):
         return  # silent drop — exact duplicate already forwarded recently
 
     ttl = payload.get("ttl", config.max_hops)
