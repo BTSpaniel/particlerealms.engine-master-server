@@ -116,6 +116,18 @@ class V3AtlasStore:
         scope_records = self._scopes.get(scope)
         if scope_records is not None and len(scope_records) >= self.config.v3_max_atlas_records_per_scope:
             raise AtlasValidationError("Atlas scope capacity is full")
+        # Multi-record scopes always retain at least one slot for another issuer.
+        issuer_scope_limit = min(
+            self.config.v3_max_atlas_records_per_issuer_per_scope,
+            max(1, self.config.v3_max_atlas_records_per_scope - 1),
+        )
+        issuer_scope_records = sum(
+            self._records[item]["issuerKeyId"] == validated["issuerKeyId"]
+            for item in scope_records or ()
+            if item in self._records
+        )
+        if issuer_scope_records >= issuer_scope_limit:
+            raise AtlasValidationError("Atlas issuer scope capacity is full")
         if scope_records is None:
             scope_records = set()
             self._scopes[scope] = scope_records

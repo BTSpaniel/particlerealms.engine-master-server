@@ -118,6 +118,9 @@ class Config:
     v3_atlas_mesh_enabled: bool = _env_bool("PARTICLE_V3_ATLAS_MESH_ENABLED", False)
     v3_max_atlas_records: int = _env_int("PARTICLE_V3_MAX_ATLAS_RECORDS", 4096)
     v3_max_atlas_records_per_scope: int = _env_int("PARTICLE_V3_MAX_ATLAS_RECORDS_PER_SCOPE", 32)
+    v3_max_atlas_records_per_issuer_per_scope: int = _env_int(
+        "PARTICLE_V3_MAX_ATLAS_RECORDS_PER_ISSUER_PER_SCOPE", 8,
+    )
     v3_max_atlas_payload_bytes: int = _env_int("PARTICLE_V3_MAX_ATLAS_PAYLOAD_BYTES", 16384)
     v3_atlas_max_ttl_seconds: int = _env_int("PARTICLE_V3_ATLAS_MAX_TTL_SECONDS", 300)
     v3_atlas_rate_burst: int = _env_int("PARTICLE_V3_ATLAS_RATE_BURST", 20)
@@ -265,6 +268,7 @@ class Config:
             "turn_ttl_seconds": (60, 86_400),
             "v3_max_atlas_records": (1, 100_000),
             "v3_max_atlas_records_per_scope": (1, 1024),
+            "v3_max_atlas_records_per_issuer_per_scope": (1, 1024),
             "v3_max_atlas_payload_bytes": (256, 1024 * 1024),
             "v3_atlas_max_ttl_seconds": (10, 3600),
             "v3_atlas_rate_burst": (1, 100_000),
