@@ -36,6 +36,11 @@ LEASE = 20
 CLOCK_SKEW = 2
 TICKET_TTL = 90
 ROOM_TTL = 300
+PUBLISHER_TTL = 86400
+PUBLISHER_RETENTION = 86400
+PUBLISHER_CAPACITY = 2048
+PUBLISHER_SUBJECT_CAPACITY = 16
+PUBLISHER_ORIGIN_CAPACITY = 16
 TICKET_ID = re.compile(r"([1-9][0-9]{8,10})-[A-Za-z0-9_-]{16,64}\Z", re.ASCII)
 
 
@@ -362,21 +367,39 @@ class GamePublishers:
         require(self.registry is not None, "game-publisher-registry-unavailable", 503)
         require(game not in self.builtins, "game-reserved-namespace", 403)
         with self.registry.transaction() as db:
+            if op == "registerPublisher":
+                # Expired publishers do not authorize games or consume live
+                # capacity. Keep one additional lease interval for safe renewal,
+                # then reclaim them so repeated expiry cannot grow storage forever.
+                # Revocations remain explicit anti-reregistration tombstones.
+                db.execute("DELETE FROM game_publishers_v1 WHERE root=? AND status!='revoked' AND expires<=?",
+                           (self.root, now-PUBLISHER_RETENTION))
             entry = db.execute("SELECT * FROM game_publishers_v1 WHERE root=? AND game=?", (self.root, game)).fetchone()
             if op == "registerPublisher":
                 fields(body, ["origin"])
                 origin = body["origin"]
                 require(entry is None or (entry["status"] != "revoked" and entry["subject"] == key
                                           and entry["origin"] == origin), "game-publisher-forbidden", 403)
-                if entry is None:
-                    count = db.execute("SELECT COUNT(*) FROM game_publishers_v1").fetchone()[0]
-                    owned = db.execute("SELECT COUNT(*) FROM game_publishers_v1 WHERE root=? AND subject=?",
-                                       (self.root, key)).fetchone()[0]
-                    require(count < 2048 and owned < 16, "game-publisher-limit", 429)
+                # A new row and an expired-row reactivation allocate one slot.
+                # An active renewal is already represented in every count, so
+                # it remains available at the exact limit but cannot perpetuate
+                # a pre-existing over-quota origin after this policy is applied.
+                allocation = int(entry is None or entry["expires"] <= now)
+                count = db.execute("""SELECT COUNT(*) FROM game_publishers_v1
+                    WHERE root=? AND status!='revoked' AND expires>?""", (self.root, now)).fetchone()[0]
+                owned = db.execute("""SELECT COUNT(*) FROM game_publishers_v1
+                    WHERE root=? AND status!='revoked' AND expires>? AND subject=?""",
+                                   (self.root, now, key)).fetchone()[0]
+                origin_owned = db.execute("""SELECT COUNT(*) FROM game_publishers_v1
+                    WHERE root=? AND status!='revoked' AND expires>? AND origin=?""",
+                                          (self.root, now, origin)).fetchone()[0]
+                require(count+allocation <= PUBLISHER_CAPACITY
+                        and owned+allocation <= PUBLISHER_SUBJECT_CAPACITY
+                        and origin_owned+allocation <= PUBLISHER_ORIGIN_CAPACITY, "game-publisher-limit", 429)
                 status = entry["status"] if entry else "community"
                 db.execute("""INSERT INTO game_publishers_v1 VALUES (?,?,?,?,?,?)
                     ON CONFLICT(root,game) DO UPDATE SET expires=excluded.expires""",
-                           (self.root, game, origin, key, status, now+86400))
+                           (self.root, game, origin, key, status, now+PUBLISHER_TTL))
             else:
                 fields(body)
                 require(key in self.operators, "game-operator-required", 403)
