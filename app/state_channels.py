@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import inspect
 import json
 import math
 import re
@@ -276,7 +277,9 @@ class StateChannelBroker:
                     results.append(result)
                 if authorize is not None:
                     with self.metrics.measure("state_sse_commit_authorize_seconds"):
-                        authorize()  # One fenced proof/nonce for the entire exact envelope.
+                        authorization = authorize()  # One fenced proof/nonce for the entire exact envelope.
+                        if inspect.isawaitable(authorization):
+                            await authorization
                 if not batch:
                     # Preserve constant-time single-message append without walking
                     # the retained ring; its validation uses the same preparation.
@@ -526,14 +529,27 @@ def create_state_channel_router(
         if not config.advertise_v3 or not config.state_sse_enabled:
             raise HTTPException(status_code=404, detail="State Channel SSE is not advertised")
 
-    def claims_for(token: str | None, channel_id: str, role: str | None = None) -> tuple[dict, dict]:
-        lease = _token_decode(token or "")
+    def require_active_claims(lease: dict | None, channel_id: str, role: str | None = None) -> dict:
         if not lease or not trust.verify_state_channel_lease(lease, channel_id=channel_id, required_role=role):
             raise HTTPException(status_code=401, detail="State Channel lease is invalid or expired")
-        claims = lease["payload"]
+        claims = lease.get("payload")
+        if not isinstance(claims, dict):
+            raise HTTPException(status_code=401, detail="State Channel lease is invalid or expired")
         if not hub.has_v3_key_hash_on_route(claims["keyHash"], claims["routeTag"]):
             raise HTTPException(status_code=401, detail="State Channel route membership is no longer active")
+        return claims
+
+    def claims_for(token: str | None, channel_id: str, role: str | None = None) -> tuple[dict, dict]:
+        lease = _token_decode(token or "")
+        claims = require_active_claims(lease, channel_id, role)
         return lease, claims
+
+    def claims_are_active(lease: dict, channel_id: str, role: str | None = None) -> bool:
+        try:
+            require_active_claims(lease, channel_id, role)
+            return True
+        except HTTPException:
+            return False
 
     def bearer(request: Request) -> str | None:
         value = request.headers.get("authorization", "")
@@ -610,6 +626,8 @@ def create_state_channel_router(
             except RelayLeaseError as exc:
                 headers = {"Retry-After": str(exc.retry_after_seconds)} if exc.retry_after_seconds else None
                 raise HTTPException(status_code=exc.status, detail=exc.code, headers=headers) from exc
+            if not hub.has_v3_key_hash_on_route(key_hash, route_tag):
+                raise HTTPException(status_code=403, detail="A proven V3 route attachment is required")
         lease = trust.issue_state_channel_lease(public_key_hex, route_tag, channel_id, role)
         metrics.increment("state_sse_leases_issued")
         batch_capability = {}
@@ -673,6 +691,8 @@ def create_state_channel_router(
                                                                      stream_generation, initial=initial))
                     except (HTTPException, RelayLeaseError):
                         break
+                    if not claims_are_active(lease, channel_id, role):
+                        break
                     initial = False
                     stream_generation = batch["generation"]
                     cursor = batch["cursor"]
@@ -684,6 +704,8 @@ def create_state_channel_router(
                         yield b": heartbeat\n\n"
                         continue
                     for record in records:
+                        if not claims_are_active(lease, channel_id, role):
+                            return
                         with metrics.measure("state_sse_stream_encode_seconds"):
                             payload = json.dumps(record["message"], separators=(",", ":"), ensure_ascii=True)
                             wire = f"id: {record['id']}\nevent: {record['event']}\ndata: {payload}\n\n".encode("utf-8")
@@ -715,6 +737,7 @@ def create_state_channel_router(
         lease, claims = claims_for(bearer(request) or request.query_params.get("token"), channel_id)
         message = (await relay("snapshot", lease, owner_for(request)) if federation is not None and federation.enabled
                    else await broker.snapshot(claims["routeTag"], channel_id))
+        require_active_claims(lease, channel_id)
         if message is None:
             raise HTTPException(status_code=404, detail="State Channel has no snapshot")
         return {"ok": True, "message": message}
@@ -744,6 +767,7 @@ def create_state_channel_router(
             sender = request.headers.get("x-particle-state-client", "")
             if not 1 <= len(sender.encode("utf-8")) <= MAX_CLIENT_ID_BYTES:
                 raise HTTPException(status_code=400, detail="State Channel sender is invalid")
+            require_active_claims(lease, channel_id, expected_role)
             federated = federation is not None and federation.enabled
             if expected_role == "client":
                 if message.get("clientId") != sender:
@@ -755,7 +779,9 @@ def create_state_channel_router(
                 record = (await relay("publish", lease, owner_for(request), message=message, sender=sender,
                                       messageWire=message_raw.decode("utf-8"),
                                       publicationProof=_token_decode(request.headers.get("x-particle-state-publication", "")))
-                          if federated else await broker.publish(claims["routeTag"], channel_id, message, sender))
+                          if federated else await broker.publish(
+                              claims["routeTag"], channel_id, message, sender,
+                              authorize=lambda: require_active_claims(lease, channel_id, expected_role)))
         except StateChannelPayloadTooLarge as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except ValueError as exc:
@@ -787,7 +813,7 @@ def create_state_channel_router(
                 require_enabled()
                 if not CHANNEL_ID.fullmatch(channel_id):
                     raise HTTPException(status_code=400, detail="State Channel id is invalid")
-                lease, _ = claims_for(bearer(request), channel_id, "authority")
+                lease, claims = claims_for(bearer(request), channel_id, "authority")
                 if federation is None or not federation.enabled:
                     raise HTTPException(status_code=404, detail="State Channel publication batching is unavailable")
                 owner = owner_for(request)
@@ -805,6 +831,7 @@ def create_state_channel_router(
                 sender = request.headers.get("x-particle-state-client", "")
                 if not 1 <= len(sender.encode("utf-8")) <= MAX_CLIENT_ID_BYTES:
                     raise HTTPException(status_code=400, detail="State Channel sender is invalid")
+                require_active_claims(lease, channel_id, "authority")
                 # Charge every contained publication, preserving the single-message
                 # admission rate. A refusal may consume rate tokens, never channel state.
                 if not publish_limiter.allow(client_key(request), cost=len(envelope["messages"])):

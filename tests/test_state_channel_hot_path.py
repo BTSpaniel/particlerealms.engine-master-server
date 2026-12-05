@@ -200,18 +200,22 @@ def test_lowered_limits_are_checked_even_for_unchanged_cached_snapshot(limit):
 
 
 @pytest.mark.parametrize("message", [projection(2, {"changed": "payload"}), nonprojection("intent")])
-def test_authorization_failure_preserves_snapshot_cache_replay_and_sequences(message):
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_authorization_failure_preserves_snapshot_cache_replay_and_sequences(message, asynchronous):
     async def check():
         service = broker()
         await service.publish(ROUTE, CHANNEL, projection(), "authority")
         before, retained = deepcopy(service.channels), service.retained_bytes
         called = []
-        def expired():
+        def reject():
             called.append(True)
             assert service.channels == before
             raise RuntimeError("lease expired")
+        async def reject_async():
+            reject()
+        authorize = reject_async if asynchronous else reject
         with pytest.raises(RuntimeError, match="lease expired"):
-            await service.publish(ROUTE, CHANNEL, message, "authority", authorize=expired)
+            await service.publish(ROUTE, CHANNEL, message, "authority", authorize=authorize)
         assert called == [True] and service.channels == before and service.retained_bytes == retained
         assert_accounting(service)
     asyncio.run(check())
