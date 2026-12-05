@@ -205,6 +205,7 @@ class Hub:
         sess = self.sessions.get(session_id)
         if sess is not None:
             sess["routes"].discard(route_id)
+            sess["discovery_cursors"].pop(route_id, None)
         self.metrics.increment("route_detachments")
         self.metrics.gauge("active_routes", len(self.routes))
 
@@ -289,12 +290,18 @@ class Hub:
         if session is None:
             return ordered[:limit]
         cursors = session["discovery_cursors"]
+        attached_routes = session["routes"]
+        for stale_route_id in set(cursors) - attached_routes:
+            cursors.pop(stale_route_id, None)
         cursor = cursors.get(route_id)
         if not isinstance(cursor, int):
             seed = hashlib.sha256(f"{requester_id}\0{route_id}".encode("utf-8")).digest()
             cursor = int.from_bytes(seed[:8], "big") % len(ordered)
         window = [ordered[(cursor + offset) % len(ordered)] for offset in range(limit)]
-        cursors[route_id] = (cursor + limit) % len(ordered)
+        if route_id in attached_routes and (
+            route_id in cursors or len(cursors) < self.config.max_routes_per_session
+        ):
+            cursors[route_id] = (cursor + limit) % len(ordered)
         self.metrics.increment("peer_discovery_windows")
         return window
 
@@ -310,6 +317,7 @@ class Hub:
                     sess = self.sessions.get(sid)
                     if sess is not None:
                         sess["routes"].discard(route_id)
+                        sess["discovery_cursors"].pop(route_id, None)
             if not route:
                 del self.routes[route_id]
         return removed

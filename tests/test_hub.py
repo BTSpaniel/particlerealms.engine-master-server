@@ -57,13 +57,31 @@ def test_attach_route_enforces_max_routes_per_session():
         pass
 
 
+def test_discovery_cursor_history_is_bounded_across_route_churn():
+    hub = make_hub(max_routes_per_session=2)
+    sid = hub.create_session(FakeWebSocket())
+    peers = [{"sessionId": f"peer-{index}"} for index in range(3)]
+    for index in range(10):
+        route_id = f"route-{index}"
+        hub.attach_route(sid, route_id)
+        assert len(hub.bounded_peer_window(sid, route_id, peers, 2)) == 2
+        assert set(hub.sessions[sid]["discovery_cursors"]) <= hub.sessions[sid]["routes"]
+        assert len(hub.sessions[sid]["discovery_cursors"]) <= 2
+        hub.detach_route(sid, route_id)
+    assert hub.sessions[sid]["discovery_cursors"] == {}
+
+
 def test_detach_route_removes_subscriber_and_empties_route():
     hub = make_hub()
     sid = hub.create_session(FakeWebSocket())
     hub.attach_route(sid, "route-1")
+    peers = [{"sessionId": f"peer-{index}"} for index in range(3)]
+    assert len(hub.bounded_peer_window(sid, "route-1", peers, 2)) == 2
+    assert "route-1" in hub.sessions[sid]["discovery_cursors"]
     hub.detach_route(sid, "route-1")
     assert hub.route_subscribers("route-1") == []
     assert "route-1" not in hub.routes
+    assert "route-1" not in hub.sessions[sid]["discovery_cursors"]
 
 
 def test_heartbeat_route_extends_lease_only_for_attached_session():
@@ -78,9 +96,13 @@ def test_prune_routes_removes_expired_leases():
     hub = make_hub()
     sid = hub.create_session(FakeWebSocket())
     hub.attach_route(sid, "route-1", ttl_seconds=-1)  # already expired
+    peers = [{"sessionId": f"peer-{index}"} for index in range(3)]
+    assert len(hub.bounded_peer_window(sid, "route-1", peers, 2)) == 2
+    assert "route-1" in hub.sessions[sid]["discovery_cursors"]
     removed = hub.prune_routes()
     assert removed == 1
     assert "route-1" not in hub.routes
+    assert "route-1" not in hub.sessions[sid]["discovery_cursors"]
 
 
 def test_remove_session_detaches_all_its_routes():
