@@ -6,7 +6,7 @@ authority: rendezvous state is ephemeral, V2 routes are opaque, and signaling
 payloads are HPKE ciphertext the service cannot inspect.
 
 It can also run the Particle settlement ledger (`settlement/`) in the same
-process. The ledger is opt-in and is the service's one durable store: a SQLite
+process. The ledger is opt-in and uses a SQLite
 database in the state directory, serving `/api/currency/v1` (see
 `deployment/realm-network-v3/RUNBOOK.md`, section 9).
 
@@ -62,6 +62,21 @@ remain necessary before production validator admission.
 `/v1/ws` and `particle-discovery/1` remain available for explicit legacy
 compatibility. V2 pin, manifest, or integrity failure never triggers an
 automatic downgrade.
+
+## Authenticated TCP stream relay
+
+Set `PARTICLE_STREAM_RELAY_CONFIG_FILE` to a protected policy file to enable
+`/v3/streams`. See the [example policy](deployment/realm-network-v3/config/stream-relay.json.example).
+The relay verifies Passport device grants and connects to explicitly allowed
+host and port pairs. Its SQLite database persists device revocations and daily
+byte usage. Both traffic directions reserve bytes against the Passport,
+client-address and global limits before forwarding.
+
+On 5 December 2026, two competing streams stopped at exactly 775 bytes for
+each independently tested limit in VPS staging. A subsequent full reboot of
+the live VPS preserved all six baseline counters across those three scopes.
+Public discovery kept its signing identity, a revoked device was refused, and
+its valid sibling completed a certificate-verified HTTPS request through the relay.
 
 ## Hosted discovery
 

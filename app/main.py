@@ -95,6 +95,13 @@ def create_app(config=None) -> FastAPI:
     if cfg.registry_config_file:
         from .network_registry import NetworkRegistry, create_network_registry_router
 
+    stream_relay = None
+    if cfg.stream_relay_config_file:
+        from streams.policy import load_policy
+        from streams.relay import StreamRelay
+        from streams.router import create_stream_router
+        stream_relay = StreamRelay(load_policy(cfg.stream_relay_config_file), node_id=cfg.node_id, metrics=app_metrics)
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         tasks = []
@@ -114,6 +121,9 @@ def create_app(config=None) -> FastAPI:
                     _app.state.network_registry = await asyncio.to_thread(NetworkRegistry.from_config_file, cfg.registry_config_file,
                         quorum_verifier=lambda report, authority, ledger: verify_quorum_report(report, authority, ledger, time.time_ns() // 1000000))
                     cleanup.push_async_callback(asyncio.to_thread, _app.state.network_registry.close)
+                if stream_relay is not None:
+                    await stream_relay.start()
+                    cleanup.push_async_callback(stream_relay.stop)
                 cleanup.push_async_callback(node_mesh.stop)
                 if games is not None:
                     await games.start(_app.state.network_registry)
@@ -144,6 +154,7 @@ def create_app(config=None) -> FastAPI:
     app.state.trust = trust
     app.state.node_mesh = node_mesh
     app.state.v3_atlas = atlas
+    app.state.stream_relay = stream_relay
     app.state.turn_issuer = turn_issuer
     app.state.state_channels = state_channels
     app.state.state_channel_federation = federation
@@ -163,6 +174,8 @@ def create_app(config=None) -> FastAPI:
         allow_headers=["content-type", "authorization", "x-particle-state-client", "last-event-id",
                        "x-particle-state-owner", "x-particle-state-publication"],
     )
+    if stream_relay is not None:
+        app.include_router(create_stream_router(stream_relay, cfg, trust))
     app.include_router(create_health_router(hub, cfg, app_metrics, trust, node_mesh, federation))
     app.include_router(create_ws_router(hub, cfg))
     app.include_router(create_v2_router(hub, cfg, trust, app_metrics, node_mesh, turn_issuer, turn_limiter, federation))

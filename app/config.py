@@ -228,6 +228,7 @@ class Config:
     settlement_config_file: str = os.environ.get("PARTICLE_SETTLEMENT_CONFIG_FILE", "")
     quorum_config_file: str = os.environ.get("PARTICLE_QUORUM_CONFIG_FILE", "")
     registry_config_file: str = os.environ.get("PARTICLE_NETWORK_REGISTRY_CONFIG_FILE", "")
+    stream_relay_config_file: str = os.environ.get("PARTICLE_STREAM_RELAY_CONFIG_FILE", "")
     settlement_key_file: str = os.environ.get("PARTICLE_SETTLEMENT_KEY_FILE", "")
     settlement_rate_burst: int = _env_int("PARTICLE_SETTLEMENT_RATE_BURST", 120)
     settlement_rate_per_second: float = _env_float("PARTICLE_SETTLEMENT_RATE_PER_SECOND", 10.0)

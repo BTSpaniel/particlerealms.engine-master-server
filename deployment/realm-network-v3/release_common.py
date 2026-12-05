@@ -66,6 +66,7 @@ INCLUDED_TREES = (
     "deployment/quorum",
     "nginx",
     "settlement",
+    "streams",
     "systemd",
     "tests",
 )

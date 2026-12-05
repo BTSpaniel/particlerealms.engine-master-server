@@ -1,0 +1,20 @@
+{
+  "enabled": true,
+  "databasePath": "/var/lib/particle-masterserver/streams.sqlite3",
+  "requiredScope": "realm.connect",
+  "allow": [
+    { "host": "dl-cdn.alpinelinux.org", "ports": [80, 443] }
+  ],
+  "limits": {
+    "bytesPerDayPerPassport": 536870912,
+    "bytesPerDayPerAddress": 1073741824,
+    "bytesPerDayGlobal": 8589934592,
+    "bytesPerSecondPerPassport": 2097152,
+    "opensPerMinutePerPassport": 120,
+    "streamsPerSession": 16,
+    "sessionsPerPassport": 2,
+    "sessions": 16,
+    "connectSeconds": 10,
+    "idleSeconds": 120
+  }
+}

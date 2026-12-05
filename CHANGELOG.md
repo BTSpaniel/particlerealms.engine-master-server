@@ -1,5 +1,11 @@
 # Changelog
 
+## 5 December 2026 - TCP relay quotas and reboot verification
+
+- The hosted TCP relay reserves its remaining daily budget before forwarding on either stream direction. Two concurrent streams competing for a 775-byte allowance stopped at exactly 775 bytes for the Passport, address and global limits in three separate private-staging cases. Each limit survived a graceful restart. The local relay suite passed all 25 cases.
+- Mixed staging traffic completed 256/256 authenticated discovery lookups and 32/32 relayed HTTPS requests. Scheduled-start p95/p99 were 1.6/3.2 ms for discovery, 10.8/154.8 ms for TCP open, and 79.5/218.4 ms for complete HTTPS. These small samples are exploratory.
+- After a full live VPS reboot, the master, edge and Cloudflare tunnel were active within 11 seconds of boot, with zero service restarts. The public manifest returned with the same signing identity 37.8 seconds after monitoring began. Four Passport counters, one address counter and the global counter all persisted. A pre-reboot revoked device was refused, its valid sibling received HTTPS 204 through the relay, and two authenticated peers discovered each other.
+
 ## 2026.11.27-r8 · 27 November 2026
 
 ### Server source
