@@ -65,6 +65,12 @@ in one maintenance operation. Existing node sockets may reconnect; mismatched
 or stale tokens fail before node-manifest parsing. Do not reuse this token as a
 TURN, metrics, signing-key, or certificate secret.
 
+Every mTLS client certificate is independently bound to its node identity by
+the `clientCertificateSha256` value in each other node's
+`PARTICLE_TRUSTED_NODES_JSON`. Rotate a client certificate and those peer pins
+together during a maintenance operation; a stale certificate or pin fails the
+mesh handshake before the connection receives node authority.
+
 Release r5 selects `PARTICLE_TURN_DISABLED=false` with managed Cloudflare TURN.
 Its key API token is a separate backend-only secret. Install or rotate it only with the
 Realm Network hidden-prompt helper, which validates and atomically writes the

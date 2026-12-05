@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
 import json
 import random
 import ssl
@@ -32,6 +33,7 @@ from .hub import Hub
 from .metrics import Metrics
 from .protocol import PROTOCOL_VERSIONS, ProtocolError, validate_v2_message
 from .rate_limits import TokenBucket
+from .session_crypto import generate_challenge
 from .strict_json import StrictJsonError, loads_strict
 from .trust import NodeTrust, parse_signed_manifest
 from .v3_atlas import AtlasValidationError, V3AtlasStore
@@ -44,6 +46,7 @@ class TrustedNode:
     node_id: str
     url: str
     server_key_pin: str
+    client_certificate_sha256: str | None = None
 
 
 class NodeMesh:
@@ -97,13 +100,21 @@ class NodeMesh:
             node_id = value.get("nodeId")
             url = value.get("url")
             pin = value.get("serverKeyPin")
+            certificate_pin = value.get("clientCertificateSha256")
             if not all(isinstance(item, str) and item for item in (node_id, url, pin)) or len(pin) != 64:
                 raise ValueError("trusted nodes require nodeId, url, and 64-character serverKeyPin")
             if node_id in result:
                 raise ValueError("trusted node IDs must be unique")
             if not all(ch in "0123456789abcdefABCDEF" for ch in pin):
                 raise ValueError("trusted node serverKeyPin must be hexadecimal")
-            result[node_id] = TrustedNode(node_id=node_id, url=url, server_key_pin=pin.lower())
+            if certificate_pin is not None and not _valid_sha256_hex(certificate_pin):
+                raise ValueError("trusted node clientCertificateSha256 must be 64-character hexadecimal")
+            result[node_id] = TrustedNode(
+                node_id=node_id,
+                url=url,
+                server_key_pin=pin.lower(),
+                client_certificate_sha256=certificate_pin.lower() if certificate_pin is not None else None,
+            )
         return result
 
     async def start(self) -> None:
@@ -123,6 +134,15 @@ class NodeMesh:
             ]
             if missing:
                 raise RuntimeError(f"node mesh mTLS configuration is missing: {', '.join(missing)}")
+            unpinned = sorted(
+                node.node_id for node in self.trusted.values()
+                if node.client_certificate_sha256 is None
+            )
+            if unpinned:
+                raise RuntimeError(
+                    "PARTICLE_TRUSTED_NODES_JSON requires clientCertificateSha256 for mTLS peers: "
+                    + ", ".join(unpinned)
+                )
         self._stopping = False
         self._started = True
         for node in self.trusted.values():
@@ -286,10 +306,17 @@ class NodeMesh:
                     return descriptor
         return None
 
-    async def accept(self, websocket: WebSocket) -> None:
+    async def accept(
+        self,
+        websocket: WebSocket,
+        *,
+        client_certificate_sha256: str | None = None,
+    ) -> None:
         # particle-node/1 is an envelope namespace, not an RFC 6455 token.
         await websocket.accept()
         try:
+            challenge = generate_challenge()
+            await _send_json(websocket, self._challenge_message(challenge))
             raw_first = await asyncio.wait_for(_receive_text(websocket), timeout=self.config.proof_deadline_seconds)
             if len(raw_first.encode("utf-8")) > self.config.max_frame_bytes:
                 await websocket.close(code=1009, reason="node hello too large")
@@ -298,11 +325,17 @@ class NodeMesh:
                 raw_first, max_bytes=self.config.max_frame_bytes, max_depth=self.config.max_json_depth,
                 max_nodes=self.config.max_json_nodes, max_string_bytes=self.config.max_frame_bytes,
             )
-            node_id = self._authenticate_hello(first)
-            if node_id is None or node_id >= self.config.node_id:
+            authenticated = self._authenticate_hello(
+                first,
+                challenge,
+                client_certificate_sha256=client_certificate_sha256,
+                require_client_certificate=self.config.node_mesh_require_mtls,
+            )
+            if authenticated is None or authenticated[0] >= self.config.node_id:
                 await websocket.close(code=1008, reason="untrusted node")
                 return
-            await websocket.send_json(self._hello_message())
+            node_id, peer_challenge = authenticated
+            await _send_json(websocket, self._hello_message(peer_challenge, node_id))
             if not await self._claim_connection(node_id, websocket):
                 return
             await self._topology_changed()
@@ -323,15 +356,32 @@ class NodeMesh:
                     open_timeout=10,
                     compression=None,
                 ) as websocket:
-                    await _send_json(websocket, self._hello_message())
+                    challenge_message = loads_strict(
+                        await asyncio.wait_for(websocket.recv(), timeout=self.config.proof_deadline_seconds),
+                        max_bytes=self.config.max_frame_bytes, max_depth=self.config.max_json_depth,
+                        max_nodes=self.config.max_json_nodes, max_string_bytes=self.config.max_frame_bytes,
+                    )
+                    challenge = self._authenticate_challenge(challenge_message)
+                    if challenge is None:
+                        raise RuntimeError("remote node did not provide a valid authentication challenge")
+                    response_challenge = generate_challenge()
+                    await _send_json(
+                        websocket,
+                        self._hello_message(challenge, node.node_id, response_challenge),
+                    )
                     response = loads_strict(
                         await asyncio.wait_for(websocket.recv(), timeout=self.config.proof_deadline_seconds),
                         max_bytes=self.config.max_frame_bytes, max_depth=self.config.max_json_depth,
                         max_nodes=self.config.max_json_nodes, max_string_bytes=self.config.max_frame_bytes,
                     )
-                    node_id = self._authenticate_hello(response, expected_node=node)
-                    if node_id is None:
-                        raise RuntimeError("remote node manifest failed pin verification")
+                    authenticated = self._authenticate_hello(
+                        response,
+                        response_challenge,
+                        expected_node=node,
+                    )
+                    if authenticated is None:
+                        raise RuntimeError("remote node failed live pinned-key authentication")
+                    node_id, _ = authenticated
                     if not await self._claim_connection(node_id, websocket):
                         raise RuntimeError("duplicate trusted-node connection")
                     await self._topology_changed()
@@ -393,26 +443,76 @@ class NodeMesh:
         self.connections[node_id] = websocket
         return True
 
-    def _authenticate_hello(self, message: dict, expected_node: TrustedNode | None = None) -> str | None:
+    def _authenticate_hello(
+        self,
+        message: dict,
+        expected_challenge: bytes,
+        expected_node: TrustedNode | None = None,
+        *,
+        client_certificate_sha256: str | None = None,
+        require_client_certificate: bool = False,
+    ) -> tuple[str, bytes] | None:
         if not _valid_node_envelope(message) or message.get("type") != "NODE_HELLO":
             return None
-        manifest = (message.get("payload") or {}).get("manifest")
-        claimed_id = ((manifest or {}).get("payload") or {}).get("nodeId")
+        if not isinstance(expected_challenge, bytes) or len(expected_challenge) != 32:
+            return None
+        hello_payload = message["payload"]
+        if set(hello_payload) != {"manifest", "proof", "challengeHex"}:
+            return None
+        manifest = hello_payload.get("manifest")
+        manifest_payload = manifest.get("payload") if isinstance(manifest, dict) else None
+        claimed_id = manifest_payload.get("nodeId") if isinstance(manifest_payload, dict) else None
+        if not isinstance(claimed_id, str) or not 1 <= len(claimed_id.encode("utf-8")) <= 128:
+            return None
         trusted = expected_node or self.trusted.get(claimed_id)
         if trusted is None or trusted.node_id != claimed_id:
             return None
+        if require_client_certificate and (
+            trusted.client_certificate_sha256 is None
+            or not _valid_sha256_hex(client_certificate_sha256)
+            or not hmac.compare_digest(
+                client_certificate_sha256.lower(), trusted.client_certificate_sha256,
+            )
+        ):
+            return None
         valid, payload = parse_signed_manifest(manifest, trusted.server_key_pin)
         now = int(time.time())
+        issued_at = payload.get("issuedAt") if payload is not None else None
+        expires_at = payload.get("expiresAt") if payload is not None else None
         if (
             not valid
             or payload is None
             or payload.get("networkRootId") != self.config.network_root_id
             or payload.get("networkRootVersion") != self.config.network_root_version
             or payload.get("networkRootRollbackVersion") != self.config.network_root_rollback_version
-            or not payload.get("issuedAt") <= now <= payload.get("expiresAt")
+            or not isinstance(issued_at, int)
+            or isinstance(issued_at, bool)
+            or not isinstance(expires_at, int)
+            or isinstance(expires_at, bool)
+            or not issued_at <= now <= expires_at
         ):
             return None
-        return claimed_id
+        peer_challenge = _decode_node_challenge(hello_payload.get("challengeHex"))
+        proof = hello_payload.get("proof")
+        proof_payload = proof.get("payload") if isinstance(proof, dict) else None
+        if peer_challenge is None or not isinstance(proof_payload, dict):
+            return None
+        expected_proof = {
+            "format": "particle-node-hello-proof/1",
+            "protocol": PROTOCOL_VERSIONS["NODE"],
+            "nodeId": claimed_id,
+            "peerNodeId": self.config.node_id,
+            "challengeHex": expected_challenge.hex(),
+            "nextChallengeHex": peer_challenge.hex(),
+            "manifestHash": hashlib.sha256(canonical_json_bytes(manifest)).hexdigest(),
+        }
+        try:
+            signing_key = bytes.fromhex(payload["signingPublicKeyHex"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        if proof_payload != expected_proof or not self.trust.verify_signed_object(proof, signing_key):
+            return None
+        return claimed_id, peer_challenge
 
     async def _handle_message(self, node_id: str, websocket, message: dict) -> None:
         if message.get("protocol") != PROTOCOL_VERSIONS["NODE"] or not isinstance(message.get("payload"), dict):
@@ -621,8 +721,51 @@ class NodeMesh:
             if not route:
                 self._route_registry.pop(route_tag, None)
 
-    def _hello_message(self) -> dict:
-        return self._message("NODE_HELLO", {"manifest": self.trust.manifest()})
+    def _challenge_message(self, challenge: bytes) -> dict:
+        if not isinstance(challenge, bytes) or len(challenge) != 32:
+            raise ValueError("node challenge must contain 32 bytes")
+        return self._message("NODE_CHALLENGE", {"challengeHex": challenge.hex()})
+
+    def _authenticate_challenge(self, message: dict) -> bytes | None:
+        if (
+            not _valid_node_envelope(message)
+            or message.get("type") != "NODE_CHALLENGE"
+            or set(message["payload"]) != {"challengeHex"}
+        ):
+            return None
+        return _decode_node_challenge(message["payload"].get("challengeHex"))
+
+    def _hello_message(
+        self,
+        challenge: bytes,
+        peer_node_id: str,
+        next_challenge: bytes | None = None,
+    ) -> dict:
+        if (
+            not isinstance(challenge, bytes)
+            or len(challenge) != 32
+            or not isinstance(peer_node_id, str)
+            or not 1 <= len(peer_node_id.encode("utf-8")) <= 128
+        ):
+            raise ValueError("node hello requires a bounded peer ID and 32-byte challenge")
+        next_challenge = next_challenge or generate_challenge()
+        if not isinstance(next_challenge, bytes) or len(next_challenge) != 32:
+            raise ValueError("node hello response challenge must contain 32 bytes")
+        manifest = self.trust.manifest()
+        proof = self.trust.sign_object({
+            "format": "particle-node-hello-proof/1",
+            "protocol": PROTOCOL_VERSIONS["NODE"],
+            "nodeId": self.config.node_id,
+            "peerNodeId": peer_node_id,
+            "challengeHex": challenge.hex(),
+            "nextChallengeHex": next_challenge.hex(),
+            "manifestHash": hashlib.sha256(canonical_json_bytes(manifest)).hexdigest(),
+        })
+        return self._message("NODE_HELLO", {
+            "manifest": manifest,
+            "proof": proof,
+            "challengeHex": next_challenge.hex(),
+        })
 
     def _state_message(self) -> dict:
         return self._message("NODE_STATE", {
@@ -813,10 +956,29 @@ def _valid_node_envelope(value) -> bool:
         and set(value) == {"protocol", "type", "id", "payload"}
         and value.get("protocol") == PROTOCOL_VERSIONS["NODE"]
         and value.get("type") in ({
-            "NODE_HELLO", "NODE_STATE", "ROUTE_REGISTER", "ROUTE_REMOVE",
+            "NODE_CHALLENGE", "NODE_HELLO", "NODE_STATE", "ROUTE_REGISTER", "ROUTE_REMOVE",
             "ROUTE_QUERY", "ROUTE_RESULT", "SIGNAL_FORWARD", "ACK", "ATLAS_PUBLISH",
         } | V3_NODE_MESSAGES | {NODE_RPC_MESSAGE})
         and isinstance(value.get("id"), str)
         and 1 <= len(value["id"]) <= 64
         and isinstance(value.get("payload"), dict)
+    )
+
+
+def _decode_node_challenge(value) -> bytes | None:
+    if (
+        not isinstance(value, str)
+        or len(value) != 64
+        or value != value.lower()
+        or any(ch not in "0123456789abcdef" for ch in value)
+    ):
+        return None
+    return bytes.fromhex(value)
+
+
+def _valid_sha256_hex(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
     )

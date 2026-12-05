@@ -227,7 +227,7 @@ keys outside the repository.
 | `PARTICLE_TURN_TTL_SECONDS` | 600 | client credential lifetime; Cloudflare mode requires 300 to 86400 seconds |
 | `PARTICLE_METRICS_TOKEN` | empty | bearer token for non-loopback metrics |
 | `PARTICLE_NODE_MESH_ENABLED` | false | enable trusted maximum-eight-node mesh |
-| `PARTICLE_TRUSTED_NODES_JSON` | `[]` | trusted endpoints, manifests, and pins |
+| `PARTICLE_TRUSTED_NODES_JSON` | `[]` | trusted `{nodeId,url,serverKeyPin,clientCertificateSha256}` peer identities |
 | `PARTICLE_NODE_MESH_REQUIRE_MTLS` | true | fail closed unless the reverse proxy verified a client certificate |
 | `PARTICLE_NODE_MESH_MEMBERSHIP_EPOCH` | 1 | operator-controlled topology generation shared by every trusted node |
 | `PARTICLE_NODE_MESH_SUSPICION_SECONDS` | 10 | quorum observation delay before removing a node from rendezvous ownership |
@@ -312,7 +312,10 @@ python generate_signing_key.py --output /etc/particle-masterserver/node-signing-
 See `TRUST_AND_ROTATION.md` for overlapping key activation, rollback metadata,
 and offline recovery. The initial node mesh is fully connected, limited to
 eight trusted nodes, uses rendezvous hashing for primary/replica route owners,
-and replicates only expiring descriptors and encrypted signal envelopes.
+and replicates only expiring descriptors and encrypted signal envelopes. When
+mTLS is enabled, each trusted entry must pin the SHA-256 digest of that peer's
+client certificate in DER form as `clientCertificateSha256`. Mesh setup also
+requires a fresh challenge signature from the entry's pinned node signing key.
 
 ## Client endpoint entry
 

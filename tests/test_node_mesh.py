@@ -126,15 +126,95 @@ def test_node_manifest_must_match_the_pinned_network_root_reference():
         "url": "wss://b.example/v2/node",
         "serverKeyPin": remote_trust.key_id,
     }])
-    local_config = Config(node_id="node-a", network_root_id="root-a", trusted_nodes_json=trusted)
+    local_config = Config(
+        node_id="node-a",
+        network_root_id="root-a",
+        trusted_nodes_json=trusted,
+        node_mesh_require_mtls=False,
+    )
     metrics = Metrics()
     mesh = NodeMesh(local_config, Hub(local_config, metrics), NodeTrust(local_config), metrics)
-    assert mesh._authenticate_hello({
-        "protocol": "particle-node/1",
-        "type": "NODE_HELLO",
-        "id": "hello",
-        "payload": {"manifest": remote_trust.manifest()},
-    }) is None
+    remote_metrics = Metrics()
+    remote = NodeMesh(
+        remote_config,
+        Hub(remote_config, remote_metrics),
+        remote_trust,
+        remote_metrics,
+    )
+    challenge = b"c" * 32
+    assert mesh._authenticate_hello(
+        remote._hello_message(challenge, local_config.node_id, b"r" * 32),
+        challenge,
+    ) is None
+
+
+def test_node_hello_rejects_manifest_replay_wrong_key_and_wrong_certificate():
+    remote_config = Config(node_id="node-a", network_root_id="shared-root")
+    remote_metrics = Metrics()
+    remote = NodeMesh(
+        remote_config,
+        Hub(remote_config, remote_metrics),
+        NodeTrust(remote_config),
+        remote_metrics,
+    )
+    certificate_pin = "1" * 64
+    local_config = Config(
+        node_id="node-b",
+        network_root_id="shared-root",
+        trusted_nodes_json=json.dumps([{
+            "nodeId": "node-a",
+            "url": "wss://a.example/v2/node",
+            "serverKeyPin": remote.trust.key_id,
+            "clientCertificateSha256": certificate_pin,
+        }]),
+    )
+    local_metrics = Metrics()
+    local = NodeMesh(
+        local_config,
+        Hub(local_config, local_metrics),
+        NodeTrust(local_config),
+        local_metrics,
+    )
+    challenge = b"a" * 32
+    next_challenge = b"b" * 32
+    hello = remote._hello_message(challenge, local_config.node_id, next_challenge)
+    authenticate = lambda message, expected=challenge, certificate=certificate_pin: local._authenticate_hello(
+        message,
+        expected,
+        client_certificate_sha256=certificate,
+        require_client_certificate=True,
+    )
+
+    assert authenticate(hello) == (remote_config.node_id, next_challenge)
+    assert authenticate({**hello, "payload": {"manifest": hello["payload"]["manifest"]}}) is None
+    assert authenticate(hello, b"z" * 32) is None
+    assert authenticate(hello, certificate="2" * 64) is None
+
+    attacker = NodeTrust(Config(node_id="node-c", network_root_id="shared-root"))
+    wrong_key_hello = {
+        **hello,
+        "payload": {
+            **hello["payload"],
+            "proof": attacker.sign_object(hello["payload"]["proof"]["payload"]),
+        },
+    }
+    assert authenticate(wrong_key_hello) is None
+
+
+def test_node_hello_proof_is_bound_to_the_intended_peer_and_manifest():
+    remote, local = _mesh("node-a"), _mesh("node-b")
+    local.trusted[remote.config.node_id] = TrustedNode(
+        remote.config.node_id,
+        "wss://a.example/v2/node",
+        remote.trust.key_id,
+    )
+    challenge = b"p" * 32
+    wrong_peer = remote._hello_message(challenge, "node-c", b"n" * 32)
+    assert local._authenticate_hello(wrong_peer, challenge) is None
+
+    valid = remote._hello_message(challenge, local.config.node_id, b"n" * 32)
+    valid["payload"]["manifest"] = remote.trust.manifest(now=int(time.time()) - 1)
+    assert local._authenticate_hello(valid, challenge) is None
 
 
 def test_excessive_node_clock_skew_is_rejected_and_exposed_to_readiness_metrics():
@@ -193,6 +273,27 @@ def test_enabled_mesh_requires_proxy_attestation_secret_with_mtls_files():
         assert False, "expected proxy attestation configuration failure"
     except RuntimeError as error:
         assert "PARTICLE_NODE_MESH_PROXY_TOKEN" in str(error)
+
+
+def test_enabled_mtls_mesh_requires_a_certificate_pin_for_every_peer():
+    config = Config(
+        node_id="node-a",
+        node_mesh_enabled=True,
+        node_mesh_require_mtls=True,
+        node_mesh_proxy_token="p" * 32,
+        node_mesh_ca_file="ca.pem",
+        node_mesh_cert_file="client.pem",
+        node_mesh_key_file="client-key.pem",
+        trusted_nodes_json=json.dumps([{
+            "nodeId": "node-b", "url": "wss://b.example/v2/node", "serverKeyPin": "b" * 64,
+        }]),
+    )
+    mesh = NodeMesh(config, Hub(config), NodeTrust(config), Metrics())
+    try:
+        asyncio.run(mesh.start())
+        assert False, "expected client-certificate pin configuration failure"
+    except RuntimeError as error:
+        assert "clientCertificateSha256" in str(error)
 
 
 def test_remote_route_descriptor_registry_has_a_hard_capacity():
@@ -297,7 +398,12 @@ def _reconnect_trace(draw, *, waits=9, successful_last=False):
         mesh.trusted[node.node_id] = node
         offered, bounds, delays, connected = [], [], [], []
         socket = _Socket()
-        async def receive(): return json.dumps(remote._hello_message())
+        server_challenge = b"s" * 32
+        async def receive():
+            if not socket.messages:
+                return json.dumps(remote._challenge_message(server_challenge))
+            response_challenge = bytes.fromhex(socket.messages[-1]["payload"]["challengeHex"])
+            return json.dumps(remote._hello_message(response_challenge, mesh.config.node_id))
         socket.recv = receive
         class Connection:
             async def __aenter__(self):

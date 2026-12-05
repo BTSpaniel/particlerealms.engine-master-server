@@ -71,8 +71,10 @@ their own verification gates.
 
 Every node uses its own signing identity and process instance. Mesh peers are
 explicitly pinned in `PARTICLE_TRUSTED_NODES_JSON`; production links use the
-existing mTLS node listener. The root ID, root version, rollback version and mesh
-membership epoch must match. Public ingress must not expose `/v2/node`.
+existing mTLS node listener, bind each verified client-certificate SHA-256
+fingerprint to its configured node, and prove the pinned signing key over a fresh
+challenge. The root ID, root version, rollback version and mesh membership epoch
+must match. Public ingress must not expose `/v2/node`.
 
 V3 route descriptors use `particle-v3-route-descriptor/1`, are signed by their
 origin node, expire with route membership, and bind the browser identity and

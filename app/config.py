@@ -191,8 +191,8 @@ class Config:
         '["https://particlerealms.online","http://127.0.0.1:9001","http://localhost:9001"]',
     )
 
-    # Particle-native trusted-node mesh. JSON is a list of
-    # {nodeId,url,serverKeyPin}; eight nodes is the first protocol ceiling.
+    # Particle-native trusted-node mesh. JSON entries contain nodeId, url,
+    # serverKeyPin and, for mTLS, clientCertificateSha256.
     trusted_nodes_json: str = os.environ.get("PARTICLE_TRUSTED_NODES_JSON", "[]")
     node_mesh_enabled: bool = _env_bool("PARTICLE_NODE_MESH_ENABLED", False)
     node_mesh_replica_count: int = _env_int("PARTICLE_NODE_MESH_REPLICA_COUNT", 2)
@@ -211,6 +211,9 @@ class Config:
     )
     node_mesh_client_verify_value: str = os.environ.get(
         "PARTICLE_NODE_MESH_CLIENT_VERIFY_VALUE", "SUCCESS",
+    )
+    node_mesh_client_cert_header: str = os.environ.get(
+        "PARTICLE_NODE_MESH_CLIENT_CERT_HEADER", "x-ssl-client-cert",
     )
     node_mesh_proxy_token_header: str = os.environ.get(
         "PARTICLE_NODE_MESH_PROXY_TOKEN_HEADER", "x-particle-node-proxy-token",

@@ -264,6 +264,9 @@ server {
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-SSL-Client-Verify $ssl_client_verify;
+        # The application hashes this verified certificate and binds it to the
+        # claimed node's clientCertificateSha256 trust entry.
+        proxy_set_header X-SSL-Client-Cert $ssl_client_escaped_cert;
         # Must exactly match PARTICLE_NODE_MESH_PROXY_TOKEN and remain outside
         # source control in the installed configuration.
         proxy_set_header X-Particle-Node-Proxy-Token replace-with-a-random-proxy-attestation-token;
