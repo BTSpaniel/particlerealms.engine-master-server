@@ -37,6 +37,7 @@ def test_reference_edge_has_finite_dos_boundaries():
         "access_log off",
         "server_name node-discovery.example.com",
         "ssl_verify_client on",
+        "proxy_set_header X-SSL-Client-Cert $ssl_client_escaped_cert",
         "proxy_set_header X-Particle-Node-Proxy-Token replace-with-a-random-proxy-attestation-token",
     ):
         assert directive in nginx

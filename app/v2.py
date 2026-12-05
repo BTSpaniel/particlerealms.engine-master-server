@@ -11,7 +11,10 @@ import hmac
 import hmac
 import json
 import time
+from urllib.parse import unquote_to_bytes
 
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes
 from fastapi import APIRouter, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -281,6 +284,7 @@ def create_v2_router(
         if not config.node_mesh_enabled:
             await websocket.close(code=1008, reason="node mesh disabled")
             return
+        client_certificate_sha256 = None
         if config.node_mesh_require_mtls:
             verified = websocket.headers.get(config.node_mesh_client_verify_header.lower(), "")
             proxy_token = websocket.headers.get(config.node_mesh_proxy_token_header.lower(), "")
@@ -294,9 +298,29 @@ def create_v2_router(
                 metrics.increment("node_mesh_mtls_rejections")
                 await websocket.close(code=1008, reason="trusted mTLS proxy required")
                 return
-        await node_mesh.accept(websocket)
+            client_certificate_sha256 = _client_certificate_sha256(
+                websocket.headers.get(config.node_mesh_client_cert_header.lower(), ""),
+            )
+            if client_certificate_sha256 is None:
+                metrics.increment("node_mesh_mtls_rejections")
+                await websocket.close(code=1008, reason="trusted mTLS proxy required")
+                return
+        await node_mesh.accept(
+            websocket,
+            client_certificate_sha256=client_certificate_sha256,
+        )
 
     return router
+
+
+def _client_certificate_sha256(value: str) -> str | None:
+    if not isinstance(value, str) or not 1 <= len(value) <= 16_384:
+        return None
+    try:
+        certificate = x509.load_pem_x509_certificate(unquote_to_bytes(value))
+    except (TypeError, ValueError):
+        return None
+    return certificate.fingerprint(hashes.SHA256()).hex()
 
 
 async def _handle_v2_message(

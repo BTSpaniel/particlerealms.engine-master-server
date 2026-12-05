@@ -96,7 +96,9 @@ sudo systemctl enable --now cloudflared
 The tunnel rule deliberately returns 404 for `/v2/node`; it is a public browser
 edge, not a trusted-node edge. If node mesh is enabled, deploy the separate
 `node-discovery.example.com` nginx virtual host, issue each node a client
-certificate, generate `PARTICLE_NODE_MESH_PROXY_TOKEN` with
+certificate, add each certificate's DER SHA-256 digest to that peer's
+`clientCertificateSha256` field in `PARTICLE_TRUSTED_NODES_JSON`, and generate
+`PARTICLE_NODE_MESH_PROXY_TOKEN` with
 `openssl rand -hex 32`, and put the same token in the installed nginx config.
 Never expose Uvicorn directly or route the node hostname through the public
 tunnel rule.
