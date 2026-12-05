@@ -4,12 +4,18 @@
 
 """Shared-registry relay ownership fencing, using only in-memory SQLite."""
 
-import pytest
+import asyncio
 from copy import copy
 from dataclasses import replace
+from types import SimpleNamespace
 
+import pytest
+
+from app.metrics import Metrics
 from app.network_registry import NetworkRegistry
+from app.state_channel_federation import StateChannelFederation
 from app.state_channel_relay_leases import RelayLeaseAuthority, RelayLeaseError, verify_owner_grant, STARTUP_QUIET_SECONDS
+from app.state_channels import StateChannelBroker
 from .test_state_channel_authority import authority_fixture, owner_request, NOW, ROUTE, CHANNEL
 from .test_v3_federation import fleet
 
@@ -74,6 +80,32 @@ def test_missing_common_authority_and_unapproved_owner_fail_closed():
             authority.claim(owner_request(proof, holder, key, owner="outside-operator"))
         assert authority.lookup(ROUTE, CHANNEL) is None
     finally:
+        registry.close()
+
+
+def test_commit_authorization_rechecks_live_membership_on_the_edge():
+    a, b, registry, authority, clock, proof, holder, key = lease_fixture()
+    session_id = b.hub.create_session(SimpleNamespace())
+    b.hub.set_v3_identity(session_id, key.hex(), key.hex())
+    b.hub.sessions[session_id]["public_key_raw"] = key
+    b.hub.sessions[session_id]["proven"] = True
+    b.hub.attach_route(session_id, ROUTE)
+    owner = authority.claim(owner_request(proof, holder, key))
+    lease = b.trust.issue_state_channel_lease(key.hex(), ROUTE, CHANNEL, "authority", now=clock[0] // 1000)
+    federation = StateChannelFederation(b, StateChannelBroker(b.config, Metrics()))
+    federation._now = lambda: clock[0]
+    body = {"lease": lease, "edgePublicKeyHex": b.trust.public_key_raw.hex(), "ownerGrant": owner}
+
+    async def check():
+        assert await federation._rpc(a.config.node_id, "edge.authorize", body) == {"authorized": True}
+        b.hub.detach_route(session_id, ROUTE)
+        with pytest.raises(RelayLeaseError, match="route-membership-inactive"):
+            await federation._rpc(a.config.node_id, "edge.authorize", body)
+
+    try:
+        asyncio.run(check())
+    finally:
+        b.hub.remove_session(session_id)
         registry.close()
 
 

@@ -131,7 +131,7 @@ class StateChannelFederation:
         self._owner_activations[scope] = (hashlib.sha256(canonical_json_bytes(owner)).digest(), deadline)
         self._next_monotonic_expiry = min(self._next_monotonic_expiry, deadline)
 
-    def _edge_claims(self, node_id, body, *, activated=True):
+    def _edge_claims(self, node_id, body, *, activated=True, writable=True):
         require(isinstance(body, dict), "state-relay-request-invalid", 400)
         try:
             lease, raw = body["lease"], bytes.fromhex(body["edgePublicKeyHex"])
@@ -147,7 +147,8 @@ class StateChannelFederation:
                     and claims["issuedAt"] <= self._now() // 1000 < claims["expiresAt"]
                     and 0 < claims["expiresAt"] - claims["issuedAt"] <= self.config.state_sse_lease_ttl_seconds,
                     "state-relay-edge-lease-invalid", 401)
-            grant = verify_owner_grant(body["ownerGrant"], self.mesh, claims["routeTag"], claims["channelId"], writable=True, now_ms=self._now())
+            grant = verify_owner_grant(body["ownerGrant"], self.mesh, claims["routeTag"], claims["channelId"],
+                                       writable=writable, now_ms=self._now())
             if activated:
                 require(self._activation(body["ownerGrant"]) is not None, "relay-owner-activation-expired", 503)
             if claims["role"] == "authority":
@@ -210,6 +211,14 @@ class StateChannelFederation:
             if operation == "owner.check":
                 return self.authority.check(body["routeTag"], body["channelId"])
             return self.authority.lookup(body["routeTag"], body["channelId"])
+        if operation == "edge.authorize":
+            # The owner checked its writable process binding before this reverse
+            # RPC; the edge binds that grant to the authenticated caller here.
+            claims, grant = self._edge_claims(self.config.node_id, body, activated=False, writable=False)
+            require(grant["ownerNodeId"] == node_id, "state-relay-owner-mismatch", 403)
+            require(self.mesh.hub.has_v3_key_hash_on_route(claims["keyHash"], claims["routeTag"]),
+                    "state-relay-route-membership-inactive", 401)
+            return {"authorized": True}
         if operation == "stream.close":
             stream_id = body.get("streamId") if isinstance(body, dict) else None
             require(isinstance(stream_id, str), "state-stream-invalid", 400)
@@ -296,12 +305,21 @@ class StateChannelFederation:
             except AuthorityProofError as exc:
                 raise RelayLeaseError("state-publication-proof-invalid", 403) from exc
 
-        def authorize_commit():
+        async def authorize_commit():
+            if node_id == self.config.node_id:
+                require(self.mesh.hub.has_v3_key_hash_on_route(claims["keyHash"], claims["routeTag"]),
+                        "state-relay-route-membership-inactive", 401)
+            else:
+                authorized = await self.mesh.rpc.call(node_id, "edge.authorize", {
+                    "lease": body["lease"], "edgePublicKeyHex": body["edgePublicKeyHex"],
+                    "ownerGrant": body["ownerGrant"],
+                })
+                require(authorized == {"authorized": True}, "state-relay-edge-authorization-invalid", 503)
             self._edge_claims(node_id, body)
             if role == "authority":
-                # The broker invokes this synchronously under its commit lock,
-                # after patch validation and memory admission. Rejected writes
-                # must not burn a nonce, and waiting cannot extend proof life.
+                # The broker resolves this callback under its commit lock after
+                # patch validation and memory admission. Rejected writes must not
+                # burn a nonce, and waiting cannot extend proof life.
                 try:
                     verify_publication(proof, message, grant, now_ms=self._now(), message_wire=message_wire)
                 except AuthorityProofError as exc:
